@@ -1,0 +1,224 @@
+use bevy::{
+    asset::embedded_asset,
+    input::{gestures::PinchGesture, mouse::MouseScrollUnit},
+    prelude::*,
+    render::render_resource::{AsBindGroup, ShaderType},
+    shader::ShaderRef,
+    sprite_render::{Material2d, Material2dPlugin},
+    window::{PrimaryWindow, WindowEvent},
+};
+
+const BACKGROUND: Color = Color::srgb_u8(22, 23, 25);
+const GRID_DEPTH: f32 = -900.0;
+const MIN_SCALE: f32 = 1.0 / 64.0;
+const MAX_SCALE: f32 = 64.0;
+
+pub(crate) struct CanvasPlugin;
+
+impl Plugin for CanvasPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "grid.wesl");
+        app.add_plugins(Material2dPlugin::<GridMaterial>::default())
+            .insert_resource(ClearColor(BACKGROUND))
+            .add_systems(Startup, setup_canvas)
+            .add_systems(Update, (navigate_canvas, fit_grid_to_window).chain());
+    }
+}
+
+#[derive(Component)]
+struct CanvasCamera;
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct GridMaterial {
+    #[uniform(0)]
+    style: GridStyle,
+}
+
+#[derive(Clone, ShaderType)]
+struct GridStyle {
+    background: LinearRgba,
+    line_color: LinearRgba,
+    world_units_per_point: f32,
+}
+
+impl Material2d for GridMaterial {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://board/grid.wesl".into()
+    }
+}
+
+fn setup_canvas(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<GridMaterial>>,
+) {
+    commands.spawn((Camera2d, CanvasCamera));
+    commands.spawn((
+        Mesh2d(meshes.add(Rectangle::new(1.0, 1.0))),
+        MeshMaterial2d(materials.add(GridMaterial {
+            style: GridStyle {
+                background: BACKGROUND.to_linear(),
+                line_color: Color::srgb_u8(58, 60, 64).to_linear(),
+                world_units_per_point: 1.0,
+            },
+        })),
+        Pickable::IGNORE,
+    ));
+}
+
+fn navigate_canvas(
+    window: Single<(Entity, &Window), With<PrimaryWindow>>,
+    camera: Single<(&mut Transform, &mut Projection), With<CanvasCamera>>,
+    mut events: MessageReader<WindowEvent>,
+) {
+    let (window_entity, window) = *window;
+    let (transform, projection) = camera.into_inner();
+    let Some(mut projection) = projection.filter_map_unchanged(|projection| match projection {
+        Projection::Orthographic(projection) => Some(projection),
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut scale = projection.scale;
+    let mut center = transform.translation.truncate();
+
+    // AppKit scroll deltas move the content in screen coordinates. The camera moves against
+    // that displacement, and the window's Y axis points down while the world's points up.
+    let screen_to_world = Vec2::new(1.0, -1.0);
+    let window_center = window.size() * 0.5;
+    let cursor_offset =
+        (window.cursor_position().unwrap_or(window_center) - window_center) * screen_to_world;
+
+    for event in events.read() {
+        let magnification = match event {
+            WindowEvent::MouseWheel(scroll) if scroll.window == window_entity => {
+                match scroll.unit {
+                    MouseScrollUnit::Pixel => {
+                        let displacement = Vec2::new(scroll.x, scroll.y) / window.scale_factor();
+                        center -= displacement * screen_to_world * scale;
+                        continue;
+                    }
+                    MouseScrollUnit::Line => (scroll.y * 0.12).exp(),
+                }
+            }
+            WindowEvent::PinchGesture(PinchGesture(delta)) if window.focused => 1.0 + delta,
+            _ => continue,
+        };
+
+        let new_scale = (scale / magnification.max(0.01)).clamp(MIN_SCALE, MAX_SCALE);
+        // Keep the world point under the cursor fixed while changing the scale.
+        center += cursor_offset * (scale - new_scale);
+        scale = new_scale;
+    }
+
+    if scale != projection.scale {
+        projection.scale = scale;
+    }
+    let translation = center.extend(transform.translation.z);
+    transform
+        .map_unchanged(|transform| &mut transform.translation)
+        .set_if_neq(translation);
+}
+
+fn fit_grid_to_window(
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
+    grid: Single<(&mut Transform, &MeshMaterial2d<GridMaterial>), Without<CanvasCamera>>,
+    mut materials: ResMut<Assets<GridMaterial>>,
+) {
+    let (camera_transform, projection) = *camera;
+    let Projection::Orthographic(projection) = projection else {
+        return;
+    };
+    let (mut transform, material) = grid.into_inner();
+
+    // One quad covers the viewport; the shader draws the grid at fixed world coordinates.
+    transform.set_if_neq(Transform {
+        translation: camera_transform.translation.truncate().extend(GRID_DEPTH),
+        scale: (window.size() * projection.scale).extend(1.0),
+        ..default()
+    });
+
+    if materials
+        .get(&material.0)
+        .is_some_and(|grid| grid.style.world_units_per_point != projection.scale)
+        && let Some(mut grid) = materials.get_mut(&material.0)
+    {
+        grid.style.world_units_per_point = projection.scale;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::{
+        input::{mouse::MouseWheel, touch::TouchPhase},
+        window::WindowResolution,
+    };
+
+    fn navigation_app(window: Window) -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.add_message::<WindowEvent>()
+            .add_systems(Update, navigate_canvas);
+        let window = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let camera = app
+            .world_mut()
+            .spawn((
+                CanvasCamera,
+                Transform::default(),
+                Projection::Orthographic(OrthographicProjection::default_2d()),
+            ))
+            .id();
+        (app, window, camera)
+    }
+
+    #[test]
+    fn trackpad_scroll_pans_both_axes_in_logical_points() {
+        let (mut app, window, camera) = navigation_app(Window {
+            resolution: WindowResolution::new(1600, 1200).with_scale_factor_override(2.0),
+            ..default()
+        });
+        app.world_mut()
+            .write_message(WindowEvent::MouseWheel(MouseWheel {
+                unit: MouseScrollUnit::Pixel,
+                x: 40.0,
+                y: -60.0,
+                window,
+                phase: TouchPhase::Moved,
+            }));
+
+        app.update();
+
+        let transform = app.world().get::<Transform>(camera).unwrap();
+        assert_eq!(transform.translation, Vec3::new(-20.0, -30.0, 0.0));
+    }
+
+    #[test]
+    fn pinch_keeps_the_world_point_under_the_cursor() {
+        let mut window = Window {
+            resolution: WindowResolution::new(800, 600),
+            focused: true,
+            ..default()
+        };
+        window.set_cursor_position(Some(Vec2::new(600.0, 200.0)));
+        let (mut app, _, camera) = navigation_app(window);
+        let cursor_offset = Vec2::new(200.0, 100.0);
+
+        for (delta, expected_scale) in [(1.0, 0.5), (-0.5, 1.0)] {
+            app.world_mut()
+                .write_message(WindowEvent::PinchGesture(PinchGesture(delta)));
+            app.update();
+
+            let transform = app.world().get::<Transform>(camera).unwrap();
+            let Some(Projection::Orthographic(projection)) = app.world().get::<Projection>(camera)
+            else {
+                panic!("expected an orthographic camera");
+            };
+            assert_eq!(projection.scale, expected_scale);
+            assert_eq!(
+                transform.translation.truncate() + cursor_offset * projection.scale,
+                cursor_offset,
+            );
+        }
+    }
+}

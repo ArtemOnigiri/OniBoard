@@ -1,4 +1,8 @@
-use bevy::{prelude::*, winit::WinitSettings};
+mod canvas;
+
+use bevy::{prelude::*, window::WindowTheme, winit::WinitSettings};
+
+use canvas::CanvasPlugin;
 
 fn main() -> AppExit {
     App::new()
@@ -6,16 +10,13 @@ fn main() -> AppExit {
             primary_window: Some(Window {
                 title: "Board".into(),
                 resolution: (1280, 800).into(),
+                window_theme: Some(WindowTheme::Dark),
+                recognize_pinch_gesture: true,
                 ..default()
             }),
             ..default()
         }))
-        .insert_resource(ClearColor(Color::srgb(0.96, 0.96, 0.94)))
         .insert_resource(WinitSettings::desktop_app())
-        .add_systems(Startup, setup_canvas)
+        .add_plugins(CanvasPlugin)
         .run()
-}
-
-fn setup_canvas(mut commands: Commands) {
-    commands.spawn(Camera2d);
 }
