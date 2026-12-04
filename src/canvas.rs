@@ -1,3 +1,9 @@
+mod history;
+mod image_editing;
+mod images;
+mod persistence;
+mod rectangle_outline;
+
 use bevy::{
     asset::embedded_asset,
     input::{gestures::PinchGesture, mouse::MouseScrollUnit},
@@ -6,12 +12,19 @@ use bevy::{
     shader::ShaderRef,
     sprite_render::{Material2d, Material2dPlugin},
     window::{PrimaryWindow, WindowEvent},
+    winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
 
 const BACKGROUND: Color = Color::srgb_u8(22, 23, 25);
 const GRID_DEPTH: f32 = -900.0;
 const MIN_SCALE: f32 = 1.0 / 64.0;
 const MAX_SCALE: f32 = 64.0;
+const SCREEN_TO_WORLD: Vec2 = Vec2::new(1.0, -1.0);
+const SHORTCUT_MODIFIERS: [KeyCode; 2] = if cfg!(target_os = "macos") {
+    [KeyCode::SuperLeft, KeyCode::SuperRight]
+} else {
+    [KeyCode::ControlLeft, KeyCode::ControlRight]
+};
 
 pub(crate) struct CanvasPlugin;
 
@@ -19,6 +32,12 @@ impl Plugin for CanvasPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "grid.wesl");
         app.add_plugins(Material2dPlugin::<GridMaterial>::default())
+            .add_plugins((
+                rectangle_outline::RectangleOutlinePlugin,
+                images::ImagePastePlugin,
+                image_editing::ImageEditingPlugin,
+                persistence::BoardPersistencePlugin,
+            ))
             .insert_resource(ClearColor(BACKGROUND))
             .add_systems(Startup, setup_canvas)
             .add_systems(Update, (navigate_canvas, fit_grid_to_window).chain());
@@ -84,10 +103,7 @@ fn navigate_canvas(
 
     // AppKit scroll deltas move the content in screen coordinates. The camera moves against
     // that displacement, and the window's Y axis points down while the world's points up.
-    let screen_to_world = Vec2::new(1.0, -1.0);
-    let window_center = window.size() * 0.5;
-    let cursor_offset =
-        (window.cursor_position().unwrap_or(window_center) - window_center) * screen_to_world;
+    let cursor_offset = cursor_offset(window);
 
     for event in events.read() {
         let magnification = match event {
@@ -95,7 +111,7 @@ fn navigate_canvas(
                 match scroll.unit {
                     MouseScrollUnit::Pixel => {
                         let displacement = Vec2::new(scroll.x, scroll.y) / window.scale_factor();
-                        center -= displacement * screen_to_world * scale;
+                        center -= displacement * SCREEN_TO_WORLD * scale;
                         continue;
                     }
                     MouseScrollUnit::Line => (scroll.y * 0.12).exp(),
@@ -118,6 +134,25 @@ fn navigate_canvas(
     transform
         .map_unchanged(|transform| &mut transform.translation)
         .set_if_neq(translation);
+}
+
+fn cursor_offset(window: &Window) -> Vec2 {
+    window.cursor_position().map_or(Vec2::ZERO, |position| {
+        screen_offset(position, window.size())
+    })
+}
+
+fn window_waker(proxy: Option<&EventLoopProxyWrapper>) -> impl Fn() + Send + use<> {
+    let proxy = proxy.map(|proxy| (**proxy).clone());
+    move || {
+        if let Some(proxy) = &proxy {
+            let _ = proxy.send_event(WinitUserEvent::WakeUp);
+        }
+    }
+}
+
+fn screen_offset(position: Vec2, viewport: Vec2) -> Vec2 {
+    (position - viewport * 0.5) * SCREEN_TO_WORLD
 }
 
 fn fit_grid_to_window(
