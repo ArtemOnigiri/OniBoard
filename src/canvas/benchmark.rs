@@ -68,23 +68,24 @@ fn run(path: &Path) -> BenchmarkResult<()> {
     let manifest = path.join("board.json");
     let fingerprint = blake3::hash(&fs::read(&manifest)?);
     let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
-            .set(WindowPlugin {
-                primary_window: Some(Window {
-                    resolution: WindowResolution::new(PHYSICAL_WIDTH, PHYSICAL_HEIGHT)
-                        .with_scale_factor_override(SCALE_FACTOR),
+    app.add_plugins(super::ModelSourcePlugin)
+        .add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        resolution: WindowResolution::new(PHYSICAL_WIDTH, PHYSICAL_HEIGHT)
+                            .with_scale_factor_override(SCALE_FACTOR),
+                        ..default()
+                    }),
+                    exit_condition: ExitCondition::DontExit,
                     ..default()
-                }),
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            })
-            .disable::<WinitPlugin>()
-            .disable::<PipelinedRenderingPlugin>(),
-    )
-    .insert_resource(BoardPath::read_only(path.to_owned()))
-    .add_plugins(CanvasPlugin)
-    .add_systems(Startup, aim_at_texture.after(setup_canvas));
+                })
+                .disable::<WinitPlugin>()
+                .disable::<PipelinedRenderingPlugin>(),
+        )
+        .insert_resource(BoardPath::read_only(path.to_owned()))
+        .add_plugins(CanvasPlugin)
+        .add_systems(Startup, aim_at_texture.after(setup_canvas));
 
     app.sub_app_mut(RenderApp)
         .init_resource::<TransparentBatches>()

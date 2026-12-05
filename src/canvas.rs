@@ -6,10 +6,13 @@ mod history;
 mod image_debug;
 mod image_editing;
 mod images;
+mod model;
 mod persistence;
 mod quad_tree;
 mod rectangle_outline;
 mod video;
+
+use std::time::{Duration, Instant};
 
 use bevy::{
     asset::embedded_asset,
@@ -21,12 +24,20 @@ use bevy::{
     window::{PrimaryWindow, WindowEvent},
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
+use uuid::Uuid;
+
+use board_images::BoardImages;
+use image_editing::ImageSelection;
+pub(crate) use model::ModelSourcePlugin;
+use model::{ModelAction, model_viewport_at};
 
 const BACKGROUND: Color = Color::srgb_u8(34, 34, 34);
 const GRID_DEPTH: f32 = -900.0;
 const MIN_SCALE: f32 = 1.0 / 64.0;
 const MAX_SCALE: f32 = 256.0;
 const SCREEN_TO_WORLD: Vec2 = Vec2::new(1.0, -1.0);
+/// A gesture keeps its target while its events, including momentum, keep arriving.
+const GESTURE_LATCH: Duration = Duration::from_millis(250);
 const SHORTCUT_MODIFIERS: [KeyCode; 2] = if cfg!(target_os = "macos") {
     [KeyCode::SuperLeft, KeyCode::SuperRight]
 } else {
@@ -47,6 +58,7 @@ impl Plugin for CanvasPlugin {
                 image_debug::ImageDebugPlugin,
                 persistence::BoardPersistencePlugin,
                 video::VideoPlugin,
+                model::ModelPlugin,
             ))
             .insert_resource(ClearColor(BACKGROUND))
             .add_systems(Startup, setup_canvas)
@@ -95,10 +107,20 @@ fn setup_canvas(
     ));
 }
 
+#[derive(Default)]
+struct GestureTarget {
+    model: Option<Uuid>,
+    until: Option<Instant>,
+}
+
 fn navigate_canvas(
     window: Single<(Entity, &Window), With<PrimaryWindow>>,
     camera: Single<(&mut Transform, &mut Projection), With<CanvasCamera>>,
     mut events: MessageReader<WindowEvent>,
+    board: Res<BoardImages>,
+    selection: Res<ImageSelection>,
+    mut model_action: MessageWriter<ModelAction>,
+    mut gesture: Local<GestureTarget>,
 ) {
     let (window_entity, window) = *window;
     let (transform, projection) = camera.into_inner();
@@ -116,6 +138,40 @@ fn navigate_canvas(
     let cursor_offset = cursor_offset(window);
 
     for event in events.read() {
+        let is_gesture = match event {
+            WindowEvent::MouseWheel(scroll) => scroll.window == window_entity,
+            WindowEvent::PinchGesture(_) => window.focused,
+            _ => false,
+        };
+        if is_gesture {
+            // Gestures over the viewport of a selected model move its camera instead of the
+            // board, so that navigating the board does not catch models passing under the cursor.
+            let now = Instant::now();
+            if gesture.until.is_none_or(|until| until < now) {
+                gesture.model = window
+                    .cursor_position()
+                    .and_then(|_| model_viewport_at(&board, center + cursor_offset * scale))
+                    .filter(|&id| selection.contains(id));
+            }
+            gesture.until = Some(now + GESTURE_LATCH);
+            if let Some(id) = gesture.model {
+                model_action.write(match event {
+                    WindowEvent::MouseWheel(scroll) => match scroll.unit {
+                        MouseScrollUnit::Pixel => ModelAction::Pan(
+                            id,
+                            Vec2::new(scroll.x, scroll.y) / window.scale_factor(),
+                        ),
+                        MouseScrollUnit::Line => ModelAction::Zoom(id, (scroll.y * 0.12).exp()),
+                    },
+                    WindowEvent::PinchGesture(PinchGesture(delta)) => {
+                        ModelAction::Zoom(id, 1.0 + delta)
+                    }
+                    _ => unreachable!(),
+                });
+                continue;
+            }
+        }
+
         let magnification = match event {
             WindowEvent::MouseWheel(scroll) if scroll.window == window_entity => {
                 match scroll.unit {
@@ -204,6 +260,9 @@ mod tests {
     fn navigation_app(window: Window) -> (App, Entity, Entity) {
         let mut app = App::new();
         app.add_message::<WindowEvent>()
+            .add_message::<ModelAction>()
+            .init_resource::<BoardImages>()
+            .init_resource::<ImageSelection>()
             .add_systems(Update, navigate_canvas);
         let window = app.world_mut().spawn((window, PrimaryWindow)).id();
         let camera = app

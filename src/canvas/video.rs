@@ -427,6 +427,7 @@ mod tests {
                 id,
                 asset: video,
                 playback: Default::default(),
+                orbit: Default::default(),
                 geometry: ImageGeometry {
                     translation: Vec3::ZERO,
                     size: Vec2::new(96.0, 54.0),

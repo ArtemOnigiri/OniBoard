@@ -15,6 +15,7 @@ use super::super::images::{
     GifAnimation, ORIGINALS, PreviewPixels, THUMBNAILS, image_from_rgba, make_thumbnail,
     read_gif_bytes, render_texture,
 };
+use super::super::model::{MODELS, ModelFile, ModelOrbit, is_model, model_extension};
 use super::super::video::{VIDEOS, VideoClip, VideoPlayback, VideoPreview, video_extension};
 
 const FORMAT_VERSION: u32 = 1;
@@ -64,6 +65,9 @@ impl BoardDocument {
                 ItemContent::Video { asset, .. } => {
                     video_name(asset)?;
                 }
+                ItemContent::Model { asset, .. } => {
+                    model_name(asset)?;
+                }
             }
         }
         Ok(())
@@ -92,12 +96,17 @@ pub(super) enum ItemContent {
         #[serde(default, skip_serializing_if = "VideoPlayback::is_default")]
         playback: VideoPlayback,
     },
+    Model {
+        asset: String,
+        #[serde(default, skip_serializing_if = "ModelOrbit::is_default")]
+        view: ModelOrbit,
+    },
 }
 
 impl ItemContent {
     pub(super) fn asset(&self) -> &str {
         match self {
-            Self::Image { asset } | Self::Video { asset, .. } => asset,
+            Self::Image { asset } | Self::Video { asset, .. } | Self::Model { asset, .. } => asset,
         }
     }
 }
@@ -116,7 +125,7 @@ impl BoardDirectory {
             .truncate(false)
             .open(root.join(".lock"))?;
         lock.try_lock()?;
-        for folder in ["assets", ORIGINALS, THUMBNAILS, VIDEOS] {
+        for folder in ["assets", ORIGINALS, THUMBNAILS, VIDEOS, MODELS] {
             let path = root.join(folder);
             fs::create_dir_all(&path)?;
             if !fs::symlink_metadata(path)?.is_dir() {
@@ -189,6 +198,12 @@ impl BoardDirectory {
             require_file(&path)?;
             return Ok(PreviewPixels::Video(VideoPreview::restore(path, max_size)?));
         }
+        if is_model(asset) {
+            model_name(asset)?;
+            let path = self.root.join(asset);
+            require_file(&path)?;
+            return Ok(PreviewPixels::Model(Arc::new(ModelFile::saved(path))));
+        }
         if original_name(asset)?.ends_with(".gif") {
             let path = self.root.join(asset);
             require_file(&path)?;
@@ -216,6 +231,16 @@ impl BoardDirectory {
             atomic_write(&path, |file| Ok(clip.copy_to(file)?))?;
         }
         clip.mark_saved(path);
+        Ok(())
+    }
+
+    pub(super) fn write_model(&self, asset: &str, model: &ModelFile) -> Result<()> {
+        model_name(asset)?;
+        let path = self.root.join(asset);
+        if !file_exists(&path)? {
+            atomic_write(&path, |file| Ok(model.copy_to(file)?))?;
+        }
+        model.mark_saved(path);
         Ok(())
     }
 
@@ -331,6 +356,19 @@ fn video_name(asset: &str) -> io::Result<&str> {
                 .is_some_and(|(stem, _)| valid_asset_stem(stem))
         })
         .ok_or_else(|| invalid(format!("invalid video path: {asset}")))
+}
+
+fn model_name(asset: &str) -> io::Result<&str> {
+    asset
+        .rsplit_once('/')
+        .filter(|&(folder, _)| folder == MODELS)
+        .map(|(_, name)| name)
+        .filter(|name| {
+            name.rsplit_once('.').is_some_and(|(stem, extension)| {
+                valid_asset_stem(stem) && model_extension(Path::new(name)) == Some(extension)
+            })
+        })
+        .ok_or_else(|| invalid(format!("invalid model path: {asset}")))
 }
 
 fn valid_asset_stem(stem: &str) -> bool {

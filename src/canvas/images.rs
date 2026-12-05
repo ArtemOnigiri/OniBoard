@@ -33,6 +33,7 @@ use super::{
     board_images::{BoardImages, ImageAsset, ImageGeometry, ImageLayers, ImageSnapshot},
     history::{ImageEdit, ImageHistory},
     image_editing::EditImages,
+    model::{MODEL_DISPLAY_SIZE, MODELS, ModelFile, model_extension, read_model},
     video::{VIDEOS, VideoPreview, video_extension},
     window_waker,
 };
@@ -69,12 +70,14 @@ pub(super) enum ImagePixels {
         animation: Arc<GifAnimation>,
     },
     Video(VideoPreview),
+    Model(Arc<ModelFile>),
 }
 
 pub(super) enum PreviewPixels {
     Static(Image, bool),
     Gif(Arc<GifAnimation>),
     Video(VideoPreview),
+    Model(Arc<ModelFile>),
 }
 
 impl ImagePixels {
@@ -83,6 +86,7 @@ impl ImagePixels {
             Self::Static { original, .. } => original.size(),
             Self::Gif { animation, .. } => animation.size(),
             Self::Video(preview) => preview.poster.size(),
+            Self::Model(_) => MODEL_DISPLAY_SIZE,
         }
     }
 
@@ -98,6 +102,7 @@ impl ImagePixels {
             )),
             Self::Gif { animation, .. } => Some(PreviewPixels::Gif(Arc::clone(animation))),
             Self::Video(preview) => Some(PreviewPixels::Video(preview.clone())),
+            Self::Model(file) => Some(PreviewPixels::Model(Arc::clone(file))),
         }
     }
 }
@@ -138,6 +143,16 @@ impl PreparedImage {
         Ok(Self {
             asset: format!("{VIDEOS}/{}.{extension}", Uuid::new_v4()),
             pixels: ImagePixels::Video(VideoPreview::import(path, extension, max_size)?),
+        })
+    }
+
+    pub(super) fn model(path: &Path, extension: &str) -> io::Result<Self> {
+        let bytes = read_model(path, extension)?;
+        // Identical files share one asset, as with images.
+        let hash = blake3::hash(&bytes);
+        Ok(Self {
+            asset: format!("{MODELS}/{hash}.{extension}"),
+            pixels: ImagePixels::Model(Arc::new(ModelFile::imported(bytes))),
         })
     }
 
@@ -247,6 +262,12 @@ impl ImageSource {
                     PreparedImage::video(&path, extension, max_size)
                         .inspect_err(|error| {
                             warn!("Could not import video {}: {error}", path.display())
+                        })
+                        .ok()
+                } else if let Some(extension) = model_extension(&path) {
+                    PreparedImage::model(&path, extension)
+                        .inspect_err(|error| {
+                            warn!("Could not import model {}: {error}", path.display())
                         })
                         .ok()
                 } else {
@@ -479,6 +500,7 @@ impl PreparedPlacement {
             id: Uuid::new_v4(),
             asset: self.image.into_asset(),
             playback: Default::default(),
+            orbit: Default::default(),
             geometry: ImageGeometry {
                 translation: position.extend(layers.next()),
                 size: display_size * scale,

@@ -19,6 +19,7 @@ use super::{
         BoardImage, GifAnimation, IMAGE_CACHE_KEEP_ALIVE, ImageThumbnail, PendingImage,
         PlaceImages, PreviewPixels,
     },
+    model::{ModelFile, ModelOrbit, ModelView, is_model},
     navigate_canvas,
     quad_tree::{Bounds, QuadTree},
     video::{VideoClip, VideoPlayback, VideoPlayer, control_reach, controls_bounds, is_video},
@@ -55,6 +56,7 @@ pub(super) struct ImageSnapshot {
     pub asset: Arc<ImageAsset>,
     pub geometry: ImageGeometry,
     pub playback: VideoPlayback,
+    pub orbit: ModelOrbit,
 }
 
 impl ImageSnapshot {
@@ -74,6 +76,7 @@ pub(super) struct BoardImages {
     revision: u64,
     playback_revision: u64,
     video_count: usize,
+    model_count: usize,
 }
 
 impl BoardImages {
@@ -98,6 +101,13 @@ impl BoardImages {
         }
     }
 
+    pub(super) fn update_model_orbit(&mut self, id: Uuid, orbit: ModelOrbit, checkpoint: bool) {
+        if let Some(item) = self.images.get_mut(&id) {
+            item.orbit = orbit;
+            self.playback_revision += u64::from(checkpoint);
+        }
+    }
+
     pub(super) fn get(&self, id: Uuid) -> Option<&ImageSnapshot> {
         self.images.get(&id)
     }
@@ -116,6 +126,10 @@ impl BoardImages {
         self.video_count > 0
     }
 
+    pub(super) fn has_models(&self) -> bool {
+        self.model_count > 0
+    }
+
     pub(super) fn insert(&mut self, image: ImageSnapshot) {
         if !image.geometry.is_valid() {
             return;
@@ -123,9 +137,11 @@ impl BoardImages {
         let id = image.id;
         let bounds = image.geometry.bounds();
         self.video_count += usize::from(is_video(&image.asset.path));
+        self.model_count += usize::from(is_model(&image.asset.path));
         if let Some(previous) = self.images.insert(id, image) {
             self.index.remove(id, previous.geometry.bounds());
             self.video_count -= usize::from(is_video(&previous.asset.path));
+            self.model_count -= usize::from(is_model(&previous.asset.path));
         }
         self.index.insert(id, bounds);
         self.revision += 1;
@@ -135,6 +151,7 @@ impl BoardImages {
         let image = self.images.remove(&id)?;
         self.index.remove(id, image.geometry.bounds());
         self.video_count -= usize::from(is_video(&image.asset.path));
+        self.model_count -= usize::from(is_model(&image.asset.path));
         self.revision += 1;
         Some(image)
     }
@@ -237,6 +254,7 @@ struct PreviewTexture {
     thumbnail_size: Option<UVec2>,
     gif: Option<PlayingGif>,
     video: Option<Arc<VideoClip>>,
+    model: Option<Arc<ModelFile>>,
 }
 
 struct PlayingGif {
@@ -253,6 +271,7 @@ impl PreviewTexture {
                 handle: textures.add(image),
                 gif: None,
                 video: None,
+                model: None,
             },
             PreviewPixels::Gif(animation) => Self {
                 thumbnail_size: None,
@@ -263,13 +282,32 @@ impl PreviewTexture {
                     frame: 0,
                 }),
                 video: None,
+                model: None,
             },
             PreviewPixels::Video(preview) => Self {
                 handle: textures.add((*preview.poster).clone()),
                 thumbnail_size: None,
                 gif: None,
                 video: Some(preview.clip),
+                model: None,
             },
+            // The model's sprite is the frame around the viewport that renders the model.
+            PreviewPixels::Model(file) => Self {
+                handle: Handle::default(),
+                thumbnail_size: None,
+                gif: None,
+                video: None,
+                model: Some(file),
+            },
+        }
+    }
+
+    fn attach(&self, entity: &mut EntityCommands) {
+        if let Some(clip) = &self.video {
+            entity.insert(VideoPlayer::new(Arc::clone(clip)));
+        }
+        if let Some(file) = &self.model {
+            entity.insert(ModelView::new(Arc::clone(file)));
         }
     }
 
@@ -421,23 +459,21 @@ fn sync_visible_images(
             ..default()
         };
         let mut visibility = Visibility::Hidden;
-        let video = if let PreviewState::Ready(preview) = &view.previews[&image.asset.path].state {
-            preview.show(&mut object, &mut sprite, &mut visibility);
-            preview
-                .video
-                .as_ref()
-                .map(|clip| VideoPlayer::new(Arc::clone(clip)))
-        } else {
-            None
+        let preview = match &view.previews[&image.asset.path].state {
+            PreviewState::Ready(preview) => Some(preview),
+            _ => None,
         };
+        if let Some(preview) = preview {
+            preview.show(&mut object, &mut sprite, &mut visibility);
+        }
         let mut entity = commands.spawn((
             object,
             Transform::from_translation(translation),
             sprite,
             visibility,
         ));
-        if let Some(video) = video {
-            entity.insert(video);
+        if let Some(preview) = preview {
+            preview.attach(&mut entity);
         }
     }
     view.viewport = viewport;
@@ -478,11 +514,7 @@ fn apply_previews(
                 && let PreviewState::Ready(preview) = &view.previews[&image.asset].state
             {
                 preview.show(&mut image, &mut sprite, &mut visibility);
-                if let Some(clip) = &preview.video {
-                    commands
-                        .entity(entity)
-                        .insert(VideoPlayer::new(Arc::clone(clip)));
-                }
+                preview.attach(&mut commands.entity(entity));
             }
         }
     }
@@ -610,6 +642,7 @@ mod tests {
                     id,
                     geometry,
                     playback: Default::default(),
+                    orbit: Default::default(),
                     asset: Arc::new(ImageAsset {
                         path: id.to_string(),
                         pending: Some(Arc::new(Mutex::new(Some(ImagePixels::Static {

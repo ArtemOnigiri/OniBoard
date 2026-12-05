@@ -19,6 +19,7 @@ use super::{
     },
     image_editing::ImageSelection,
     images::{ImagePixels, PendingImage},
+    model::is_model,
     setup_canvas,
     video::is_video,
     window_waker,
@@ -223,7 +224,11 @@ fn load_board(
             asset: Arc::clone(asset),
             playback: match &item.content {
                 ItemContent::Video { playback, .. } => playback.normalized(),
-                ItemContent::Image { .. } => Default::default(),
+                ItemContent::Image { .. } | ItemContent::Model { .. } => Default::default(),
+            },
+            orbit: match &item.content {
+                ItemContent::Model { view, .. } => view.normalized(),
+                ItemContent::Image { .. } | ItemContent::Video { .. } => Default::default(),
             },
             geometry: ImageGeometry {
                 translation: Vec3::new(item.x, item.y, layers.next()),
@@ -318,7 +323,8 @@ fn autosave_board(
     let flush = closing || exiting;
     let dragging = selection.is_dragging();
     let finished_drag = std::mem::replace(&mut storage.was_dragging, dragging) && !dragging;
-    storage.dirty |= edited || (flush && board.has_videos());
+    // Video positions and model views change without checkpoints.
+    storage.dirty |= edited || (flush && (board.has_videos() || board.has_models()));
 
     let queued_edits = storage.dirty;
     let completed = if let Some(result) = storage.completed_save(flush) {
@@ -362,6 +368,11 @@ fn board_snapshot(board: &BoardImages) -> BoardSnapshot {
                     asset: object.asset.path.clone(),
                     playback: object.playback,
                 }
+            } else if is_model(&object.asset.path) {
+                ItemContent::Model {
+                    asset: object.asset.path.clone(),
+                    view: object.orbit,
+                }
             } else {
                 ItemContent::Image {
                     asset: object.asset.path.clone(),
@@ -404,6 +415,13 @@ fn write_board(
                 let clip = Arc::clone(&preview.clip);
                 drop(pixels);
                 directory.write_video(&path, &clip)?;
+                *pending.lock().unwrap() = None;
+                continue;
+            }
+            Some(ImagePixels::Model(model)) => {
+                let model = Arc::clone(model);
+                drop(pixels);
+                directory.write_model(&path, &model)?;
                 *pending.lock().unwrap() = None;
                 continue;
             }
@@ -465,6 +483,7 @@ mod tests {
         history::HistoryStep,
         image_editing::{ImageEditingPlugin, tests::queue_history_key},
         images::{BoardImage, ORIGINALS, PreparedImage, THUMBNAILS, test_gif},
+        model::{ModelOrbit, ModelView},
         video::{
             VideoAction, VideoPlayback, VideoPlayer, add_headless_video_players, write_test_video,
         },
@@ -560,6 +579,7 @@ mod tests {
                 id,
                 asset: PreparedImage::new(image).unwrap().into_asset(),
                 playback: Default::default(),
+                orbit: Default::default(),
                 geometry: ImageGeometry {
                     translation: Vec3::new(0.0, 0.0, depth),
                     size: Vec2::new(120.0, 80.0),
@@ -665,6 +685,7 @@ mod tests {
                 asset: Arc::clone(&asset),
                 geometry,
                 playback: Default::default(),
+                orbit: Default::default(),
             });
         flush(&mut app, window);
         assert_eq!(fs::read(directory.0.join(&asset.path)).unwrap(), expected);
@@ -739,6 +760,56 @@ mod tests {
     }
 
     #[test]
+    fn saves_model_bytes_and_restores_its_view_after_reopening() {
+        let directory = TestDirectory::new();
+        let (mut app, window) = test_app(&directory.0);
+        let source = directory.0.join("source.GLB");
+        let bytes = b"glTF\x02\0\0\0model".to_vec();
+        fs::write(&source, &bytes).unwrap();
+        let asset = PreparedImage::model(&source, "glb").unwrap().into_asset();
+        fs::remove_file(source).unwrap();
+        let view = ModelOrbit {
+            yaw: 1.0,
+            pitch: -0.25,
+            distance: 0.5,
+            focus: [0.1, 0.2, 0.3],
+        };
+        let geometry = ImageGeometry {
+            translation: Vec3::ZERO,
+            size: Vec2::new(320.0, 240.0),
+        };
+        let id = Uuid::new_v4();
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .insert(ImageSnapshot {
+                id,
+                asset: Arc::clone(&asset),
+                geometry,
+                playback: Default::default(),
+                orbit: view,
+            });
+        flush(&mut app, window);
+        drop(app);
+        assert!(asset.path.starts_with("assets/model/") && asset.path.ends_with(".glb"));
+        assert_eq!(fs::read(directory.0.join(&asset.path)).unwrap(), bytes);
+        assert!(matches!(
+            &read_manifest(&directory.0).items[0].content,
+            ItemContent::Model { asset: path, view: saved } if *path == asset.path && *saved == view
+        ));
+
+        let (mut reopened, _) = test_app(&directory.0);
+        assert_eq!(board_image(&reopened, id).geometry, geometry);
+        assert_eq!(board_image(&reopened, id).orbit, view);
+        wait_for_previews(&mut reopened);
+        let world = reopened.world_mut();
+        let object = world
+            .query_filtered::<&BoardImage, With<ModelView>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(object.id, id);
+    }
+
+    #[test]
     fn saves_original_gif_bytes_and_loads_the_animation_after_reopening() {
         let directory = TestDirectory::new();
         let (mut app, window) = test_app(&directory.0);
@@ -754,6 +825,7 @@ mod tests {
                 id,
                 asset,
                 playback: Default::default(),
+                orbit: Default::default(),
                 geometry: ImageGeometry {
                     translation: Vec3::ZERO,
                     size: Vec2::new(120.0, 60.0),

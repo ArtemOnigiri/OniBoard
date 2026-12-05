@@ -13,6 +13,7 @@ use super::{
     cursor_offset,
     history::{GeometryChange, HistoryStep, ImageEdit, ImageHistory},
     images::PasteImage,
+    model::{ModelAction, model_viewport_at},
     navigate_canvas,
     quad_tree::Bounds,
     rectangle_outline::RectangleOutline,
@@ -52,6 +53,7 @@ impl Plugin for ImageEditingPlugin {
             .init_resource::<BoardClipboard<Vec<ImageSnapshot>>>()
             .add_message::<PasteImage>()
             .add_message::<VideoAction>()
+            .add_message::<ModelAction>()
             .add_systems(Startup, spawn_selection_overlay)
             .add_systems(
                 Update,
@@ -74,8 +76,15 @@ pub(super) struct ImageSelection {
 }
 
 impl ImageSelection {
+    pub(super) fn contains(&self, id: Uuid) -> bool {
+        self.images.contains(&id)
+    }
+
     pub(super) fn is_dragging(&self) -> bool {
-        matches!(self.drag, Some(Drag::Transform(_) | Drag::VideoSlider(_)))
+        matches!(
+            self.drag,
+            Some(Drag::Transform(_) | Drag::VideoSlider(_) | Drag::ModelOrbit { .. })
+        )
     }
 
     pub(super) fn video_seek(&self) -> Option<(Uuid, f32)> {
@@ -176,6 +185,7 @@ enum Drag {
     Transform(ImageDrag),
     VideoSlider(VideoSlider),
     VideoPlayback(Uuid),
+    ModelOrbit { id: Uuid, pointer: Vec2 },
 }
 
 struct VideoSlider {
@@ -247,6 +257,7 @@ fn edit_images(
     mut layers: ResMut<ImageLayers>,
     mut paste_image: MessageWriter<PasteImage>,
     mut video_action: MessageWriter<VideoAction>,
+    mut model_action: MessageWriter<ModelAction>,
     mut local: Local<EditorInput>,
 ) {
     let (window_entity, window, cursor_icon) = *window;
@@ -266,6 +277,10 @@ fn edit_images(
         match event {
             WindowEvent::CursorMoved(event) if event.window == window_entity => {
                 *pointer = Some(event.position);
+                if let Some(Drag::ModelOrbit { id, pointer }) = &mut selection.drag {
+                    model_action.write(ModelAction::Orbit(*id, event.position - *pointer));
+                    *pointer = event.position;
+                }
                 let point = to_world(event.position);
                 if focused && selection.drag.is_none() {
                     let control = control_at(&images, point, scale, bottom, selection.volume_popup);
@@ -297,7 +312,9 @@ fn edit_images(
                                 Some((id, control)) => {
                                     selection.press_video_control(id, control, point);
                                 }
-                                None => begin_drag(&images, &mut selection, point, scale),
+                                None => {
+                                    begin_press(&images, &mut selection, point, position, scale)
+                                }
                             }
                         }
                     }
@@ -561,6 +578,7 @@ fn cursor_at(
     match &selection.drag {
         Some(Drag::Marquee { .. }) => SystemCursorIcon::Crosshair,
         Some(Drag::VideoSlider(_) | Drag::VideoPlayback(_)) => SystemCursorIcon::Pointer,
+        Some(Drag::ModelOrbit { .. }) => SystemCursorIcon::Grabbing,
         Some(Drag::Transform(drag)) => match drag.kind {
             DragKind::Resize { corner, .. } => resize_cursor(corner),
             DragKind::Move => SystemCursorIcon::Default,
@@ -568,7 +586,32 @@ fn cursor_at(
         None => selection
             .bounds(images)
             .and_then(|bounds| corner_at(bounds, point, scale))
-            .map_or(SystemCursorIcon::Default, resize_cursor),
+            .map(resize_cursor)
+            .or_else(|| model_viewport_at(images, point).map(|_| SystemCursorIcon::Grab))
+            .unwrap_or(SystemCursorIcon::Default),
+    }
+}
+
+/// Starts orbiting a model when the press lands inside its viewport. Its frame, and resize
+/// handles over the viewport, still move and resize it.
+fn begin_press(
+    images: &BoardImages,
+    selection: &mut ImageSelection,
+    point: Vec2,
+    pointer: Vec2,
+    scale: f32,
+) {
+    let on_handle = selection
+        .bounds(images)
+        .is_some_and(|bounds| corner_at(bounds, point, scale).is_some());
+    if !on_handle && let Some(id) = model_viewport_at(images, point) {
+        if !selection.images.contains(&id) {
+            selection.images.clear();
+            selection.images.push(id);
+        }
+        selection.drag = Some(Drag::ModelOrbit { id, pointer });
+    } else {
+        begin_drag(images, selection, point, scale);
     }
 }
 
@@ -631,7 +674,7 @@ fn apply_drag(images: &mut BoardImages, selection: &mut ImageSelection, point: V
             slider.drag_to(point);
             return;
         }
-        None | Some(Drag::VideoPlayback(_)) => return,
+        None | Some(Drag::VideoPlayback(_) | Drag::ModelOrbit { .. }) => return,
     };
     let (anchor, scale, offset) = match drag.kind {
         DragKind::Move => (Vec2::ZERO, 1.0, point - drag.start),
@@ -920,6 +963,7 @@ pub(super) mod tests {
             crate::canvas::board_images::ImageSnapshot {
                 id,
                 playback: Default::default(),
+                orbit: Default::default(),
                 asset: Arc::new(ImageAsset {
                     path: "assets/img/test.png".into(),
                     pending: None,
@@ -1116,6 +1160,7 @@ pub(super) mod tests {
         world.resource_mut::<BoardImages>().insert(ImageSnapshot {
             id: front,
             playback: Default::default(),
+            orbit: Default::default(),
             asset: PreparedImage::gif(test_gif(), 256).unwrap().into_asset(),
             geometry: ImageGeometry {
                 translation: Vec3::new(40.0, -12.0, gif_depth),

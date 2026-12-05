@@ -2,7 +2,7 @@ mod canvas;
 
 use bevy::{prelude::*, window::WindowTheme, winit::WinitSettings};
 
-use canvas::CanvasPlugin;
+use canvas::{CanvasPlugin, ModelSourcePlugin};
 
 fn main() -> AppExit {
     #[cfg(feature = "benchmark")]
@@ -11,6 +11,8 @@ fn main() -> AppExit {
     }
 
     App::new()
+        // Asset sources have to be registered before the asset plugin.
+        .add_plugins(ModelSourcePlugin)
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Board".into(),
