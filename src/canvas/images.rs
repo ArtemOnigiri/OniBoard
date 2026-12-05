@@ -1,6 +1,10 @@
+mod clipboard_gif;
+mod gif;
 mod mipmaps;
 
 use std::{
+    fs, io,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
@@ -14,22 +18,25 @@ use bevy::{
         render_resource::{Extent3d, TextureDimension, TextureFormat},
         renderer::RenderDevice,
     },
-    window::{PrimaryWindow, WindowCloseRequested},
+    window::{FileDragAndDrop, PrimaryWindow, WindowCloseRequested},
     winit::EventLoopProxyWrapper,
 };
-use image::{RgbaImage, imageops};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage, imageops};
 use uuid::Uuid;
 
+#[cfg(test)]
+pub(super) use gif::test_gif;
+pub(super) use gif::{GifAnimation, read_gif_bytes};
+
 use super::{
-    CanvasCamera, SHORTCUT_MODIFIERS,
-    board_images::{BoardImages, ImageAsset, ImageGeometry, ImageSnapshot},
-    cursor_offset,
+    CanvasCamera,
+    board_images::{BoardImages, ImageAsset, ImageGeometry, ImageLayers, ImageSnapshot},
     history::{ImageEdit, ImageHistory},
     image_editing::EditImages,
     window_waker,
 };
 
-pub(super) struct ImagePastePlugin;
+pub(super) struct ImageImportPlugin;
 
 pub(super) const ORIGINALS: &str = "assets/img";
 pub(super) const THUMBNAILS: &str = "assets/thumb";
@@ -50,15 +57,43 @@ pub(super) struct ImageThumbnail {
     pub size: UVec2,
 }
 
-pub(super) struct ImagePixels {
-    pub original: Image,
-    pub thumbnail: Option<Image>,
-    pub prepared_preview: Option<Image>,
+pub(super) enum ImagePixels {
+    Static {
+        original: Image,
+        thumbnail: Option<Image>,
+        prepared_preview: Option<Image>,
+    },
+    Gif {
+        bytes: Vec<u8>,
+        animation: Arc<GifAnimation>,
+    },
+}
+
+pub(super) enum PreviewPixels {
+    Static(Image, bool),
+    Gif(Arc<GifAnimation>),
 }
 
 impl ImagePixels {
-    pub(super) fn take_prepared_preview(&mut self) -> Option<(Image, bool)> {
-        Some((self.prepared_preview.take()?, self.thumbnail.is_some()))
+    fn size(&self) -> UVec2 {
+        match self {
+            Self::Static { original, .. } => original.size(),
+            Self::Gif { animation, .. } => animation.size(),
+        }
+    }
+
+    pub(super) fn take_prepared_preview(&mut self) -> Option<PreviewPixels> {
+        match self {
+            Self::Static {
+                thumbnail,
+                prepared_preview,
+                ..
+            } => Some(PreviewPixels::Static(
+                prepared_preview.take()?,
+                thumbnail.is_some(),
+            )),
+            Self::Gif { animation, .. } => Some(PreviewPixels::Gif(Arc::clone(animation))),
+        }
     }
 }
 
@@ -77,11 +112,20 @@ impl PreparedImage {
         let texture = render_texture(thumbnail.as_ref().unwrap_or(&image).clone());
         Some(Self {
             asset: format!("{ORIGINALS}/{}.png", hash.finalize()),
-            pixels: ImagePixels {
+            pixels: ImagePixels::Static {
                 original: image,
                 thumbnail,
                 prepared_preview: Some(texture),
             },
+        })
+    }
+
+    pub(super) fn gif(bytes: Vec<u8>, max_size: u32) -> image::ImageResult<Self> {
+        let animation = Arc::new(GifAnimation::decode(&bytes, max_size)?);
+        let hash = blake3::hash(&bytes);
+        Ok(Self {
+            asset: format!("{ORIGINALS}/{hash}.gif"),
+            pixels: ImagePixels::Gif { bytes, animation },
         })
     }
 
@@ -133,30 +177,14 @@ pub(super) fn render_texture(mut image: Image) -> Image {
     image
 }
 
-#[derive(Resource, Default)]
-pub(super) struct ImageLayers(f32);
-
-impl ImageLayers {
-    pub(super) fn next(&mut self) -> f32 {
-        let layer = self.0;
-        self.0 = if layer < 100.0 {
-            (layer + 0.01).min(100.0)
-        } else {
-            // Keep distinct depths on large boards while reserving space for selection overlays.
-            layer.next_up().min(150.0)
-        };
-        layer
-    }
-}
-
-impl Plugin for ImagePastePlugin {
+impl Plugin for ImageImportPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ImageLayers>()
-            .add_systems(Startup, start_paste_worker)
+        app.add_systems(Startup, start_image_import_worker)
             .add_systems(
                 Update,
                 (
-                    paste_position.pipe(request_paste).run_if(paste_requested),
+                    request_paste,
+                    import_dropped_files,
                     place_images.in_set(PlaceImages),
                 )
                     .chain()
@@ -168,37 +196,87 @@ impl Plugin for ImagePastePlugin {
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PlaceImages;
 
+#[derive(Message)]
+pub(super) struct PasteImage(pub Vec2);
+
 #[derive(Resource)]
-struct PasteWorker {
-    requests: mpsc::Sender<(PastePosition, Image)>,
-    results: Mutex<mpsc::Receiver<Option<PreparedPaste>>>,
+struct ImageImportWorker {
+    requests: mpsc::Sender<(ImagePlacement, ImageSource)>,
+    results: Mutex<mpsc::Receiver<Option<PreparedPlacement>>>,
     pending: usize,
     max_size: u32,
 }
 
-impl PasteWorker {
-    fn submit(&mut self, position: PastePosition, image: Image) {
-        if self.requests.send((position, image)).is_ok() {
+impl ImageImportWorker {
+    fn submit(&mut self, position: ImagePlacement, source: ImageSource) {
+        if self.requests.send((position, source)).is_ok() {
             self.pending += 1;
         } else {
-            error!("Paste worker stopped");
+            error!("Image import worker stopped");
         }
     }
 }
 
-struct PastePosition {
+enum ImageSource {
+    Clipboard(Image),
+    ClipboardGif(Vec<u8>),
+    File(PathBuf),
+}
+
+impl ImageSource {
+    fn prepare(self, position: ImagePlacement, max_size: u32) -> Option<PreparedPlacement> {
+        let image = match self {
+            Self::Clipboard(image) => PreparedImage::new(image),
+            Self::ClipboardGif(bytes) => PreparedImage::gif(bytes, max_size)
+                .inspect_err(|error| warn!("Could not paste GIF: {error}"))
+                .ok(),
+            Self::File(path) => read_file_image(&path, max_size)
+                .inspect_err(|error| warn!("Could not import image {}: {error}", path.display()))
+                .ok()
+                .flatten(),
+        }?;
+        Some(PreparedPlacement { position, image })
+    }
+}
+
+fn read_file_image(path: &Path, max_size: u32) -> image::ImageResult<Option<PreparedImage>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a regular file").into());
+    }
+
+    let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+    if reader.format() == Some(ImageFormat::Gif) {
+        let bytes = read_gif_bytes(reader.into_inner())?;
+        return PreparedImage::gif(bytes, max_size).map(Some);
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_size);
+    limits.max_image_height = Some(max_size);
+    reader.limits(limits.clone());
+
+    let mut decoder = reader.into_decoder()?;
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder.orientation()?;
+    let mut pixels = DynamicImage::from_decoder(decoder)?;
+    pixels.apply_orientation(orientation);
+    Ok(PreparedImage::new(image_from_rgba(pixels.into_rgba8())))
+}
+
+#[derive(Clone, Copy)]
+struct ImagePlacement {
     viewport: Vec2,
     cursor: Vec2,
     center: Vec2,
     scale: f32,
 }
 
-struct PreparedPaste {
-    position: PastePosition,
+struct PreparedPlacement {
+    position: ImagePlacement,
     image: PreparedImage,
 }
 
-fn start_paste_worker(
+fn start_image_import_worker(
     mut commands: Commands,
     device: Option<Res<RenderDevice>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
@@ -206,38 +284,27 @@ fn start_paste_worker(
     let Some(device) = device else { return };
     let max_size = device.limits().max_texture_dimension_2d;
     let wake = window_waker(proxy.as_deref());
-    let (requests, jobs) = mpsc::channel();
+    let (requests, jobs) = mpsc::channel::<(ImagePlacement, ImageSource)>();
     let (results, responses) = mpsc::channel();
     let thread = thread::Builder::new()
-        .name("board-paste".into())
+        .name("board-image-import".into())
         .spawn(move || {
-            for (position, image) in jobs {
-                let paste =
-                    PreparedImage::new(image).map(|image| PreparedPaste { position, image });
-                if results.send(paste).is_err() {
+            for (position, source) in jobs {
+                if results.send(source.prepare(position, max_size)).is_err() {
                     break;
                 }
                 wake();
             }
         });
     match thread {
-        Ok(_) => commands.insert_resource(PasteWorker {
+        Ok(_) => commands.insert_resource(ImageImportWorker {
             requests,
             results: Mutex::new(responses),
             pending: 0,
             max_size,
         }),
-        Err(error) => error!("Could not start paste worker: {error}"),
+        Err(error) => error!("Could not start image import worker: {error}"),
     }
-}
-
-fn paste_requested(
-    keyboard: Res<ButtonInput<KeyCode>>,
-    window: Single<&Window, With<PrimaryWindow>>,
-) -> bool {
-    window.focused
-        && keyboard.just_pressed(KeyCode::KeyV)
-        && keyboard.any_pressed(SHORTCUT_MODIFIERS)
 }
 
 fn read_clipboard_image(clipboard: &mut Clipboard, max_size: u32) -> Option<Image> {
@@ -258,41 +325,79 @@ fn read_clipboard_image(clipboard: &mut Clipboard, max_size: u32) -> Option<Imag
     Some(image)
 }
 
-fn paste_position(
-    window: Single<&Window, With<PrimaryWindow>>,
-    camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
-) -> Option<PastePosition> {
-    let (camera_transform, Projection::Orthographic(projection)) = *camera else {
+fn image_placement(
+    window: &Window,
+    camera: (&Transform, &Projection),
+    cursor: Vec2,
+) -> Option<ImagePlacement> {
+    let (camera_transform, Projection::Orthographic(projection)) = camera else {
         return None;
     };
     let viewport = window.size();
     if viewport.min_element() <= 0.0 {
         return None;
     }
-    Some(PastePosition {
+    Some(ImagePlacement {
         viewport,
-        cursor: cursor_offset(&window),
+        cursor,
         center: camera_transform.translation.truncate(),
         scale: projection.scale,
     })
 }
 
 fn request_paste(
-    In(position): In<Option<PastePosition>>,
-    worker: Option<ResMut<PasteWorker>>,
+    mut requests: MessageReader<PasteImage>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
+    worker: Option<ResMut<ImageImportWorker>>,
     mut clipboard: ResMut<Clipboard>,
 ) {
-    let (Some(position), Some(mut worker)) = (position, worker) else {
+    let Some(mut worker) = worker else { return };
+    for request in requests.read() {
+        let Some(position) = image_placement(&window, *camera, request.0) else {
+            continue;
+        };
+        if let Some(bytes) = clipboard_gif::read_data() {
+            worker.submit(position, ImageSource::ClipboardGif(bytes));
+            continue;
+        }
+        let files = clipboard_gif::read_files();
+        if !files.is_empty() {
+            for path in files {
+                worker.submit(position, ImageSource::File(path));
+            }
+            continue;
+        }
+        // Bevy's text editing systems also use the Clipboard resource.
+        if let Some(image) = read_clipboard_image(&mut clipboard, worker.max_size) {
+            worker.submit(position, ImageSource::Clipboard(image));
+        }
+    }
+}
+
+fn import_dropped_files(
+    mut drops: MessageReader<FileDragAndDrop>,
+    window: Single<(Entity, &Window), With<PrimaryWindow>>,
+    camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
+    worker: Option<ResMut<ImageImportWorker>>,
+) {
+    let (window_entity, window) = *window;
+    let Some(mut worker) = worker else { return };
+    // File-drop events carry no cursor coordinates, and the cursor may be stale during a drag.
+    let Some(position) = image_placement(window, *camera, Vec2::ZERO) else {
         return;
     };
-    // Bevy's text editing systems also use the Clipboard resource.
-    if let Some(image) = read_clipboard_image(&mut clipboard, worker.max_size) {
-        worker.submit(position, image);
+    for drop in drops.read() {
+        if let FileDragAndDrop::DroppedFile { window, path_buf } = drop
+            && *window == window_entity
+        {
+            worker.submit(position, ImageSource::File(path_buf.clone()));
+        }
     }
 }
 
 fn place_images(
-    worker: Option<ResMut<PasteWorker>>,
+    worker: Option<ResMut<ImageImportWorker>>,
     mut images: ResMut<BoardImages>,
     mut layers: ResMut<ImageLayers>,
     mut history: ResMut<ImageHistory>,
@@ -310,35 +415,35 @@ fn place_images(
             results.try_recv()
         };
         match result {
-            Ok(paste) => {
+            Ok(image) => {
                 worker.pending -= 1;
-                if let Some(paste) = paste {
-                    paste.insert(&mut images, &mut layers, &mut history);
+                if let Some(image) = image {
+                    image.insert(&mut images, &mut layers, &mut history);
                 }
             }
             Err(mpsc::TryRecvError::Empty) => break,
             Err(mpsc::TryRecvError::Disconnected) => {
                 worker.pending = 0;
-                error!("Paste worker stopped before finishing the paste");
+                error!("Image import worker stopped before finishing all requests");
             }
         }
     }
 }
 
-impl PreparedPaste {
+impl PreparedPlacement {
     fn insert(
         self,
         images: &mut BoardImages,
         layers: &mut ImageLayers,
         history: &mut ImageHistory,
     ) {
-        let PastePosition {
+        let ImagePlacement {
             viewport,
             cursor,
             center,
             scale,
         } = self.position;
-        let pixels = self.image.pixels.original.size_f32();
+        let pixels = self.image.pixels.size().as_vec2();
         if pixels.min_element() <= 0.0 {
             return;
         }
@@ -355,7 +460,7 @@ impl PreparedPaste {
             },
         };
         images.insert(snapshot.clone());
-        history.record(ImageEdit::Insert(snapshot));
+        history.record(ImageEdit::Insert(vec![snapshot]));
     }
 }
 
@@ -371,41 +476,42 @@ mod tests {
     use crate::canvas::{
         board_images::BoardImagesPlugin,
         history::HistoryStep,
-        image_editing::{ImageEditingPlugin, tests::queue_history_key},
+        image_editing::{
+            ImageEditingPlugin,
+            tests::{queue_clipboard_key, queue_history_key},
+        },
     };
 
     #[derive(Resource, Default)]
-    struct TestClipboard(Option<Image>);
+    struct TestClipboard(Option<ImageSource>);
 
-    struct PasteFixture {
-        requests: mpsc::Receiver<(PastePosition, Image)>,
-        results: mpsc::Sender<Option<PreparedPaste>>,
+    struct ImportFixture {
+        requests: mpsc::Receiver<(ImagePlacement, ImageSource)>,
+        results: mpsc::Sender<Option<PreparedPlacement>>,
     }
 
-    impl PasteFixture {
-        fn finish_paste(&self) {
-            let (position, image) = self.requests.try_recv().unwrap();
-            let image = PreparedImage::new(image).unwrap();
+    impl ImportFixture {
+        fn finish_import(&self) {
+            let (position, source) = self.requests.try_recv().unwrap();
             self.results
-                .send(Some(PreparedPaste { position, image }))
+                .send(source.prepare(position, u32::MAX))
                 .unwrap();
         }
     }
 
-    fn test_app(window: Window, transform: Transform, scale: f32) -> (App, PasteFixture) {
+    fn test_app(window: Window, transform: Transform, scale: f32) -> (App, ImportFixture) {
         let mut app = App::new();
         let (requests, jobs) = mpsc::channel();
         let (results, responses) = mpsc::channel();
         app.init_resource::<Assets<Image>>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<ColorMaterial>>()
-            .init_resource::<ImageLayers>()
-            .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<TestClipboard>()
+            .add_message::<FileDragAndDrop>()
             .add_message::<WindowEvent>()
             .add_message::<WindowCloseRequested>()
             .add_plugins((BoardImagesPlugin, ImageEditingPlugin))
-            .insert_resource(PasteWorker {
+            .insert_resource(ImageImportWorker {
                 requests,
                 results: Mutex::new(responses),
                 pending: 0,
@@ -414,19 +520,21 @@ mod tests {
             .add_systems(
                 Update,
                 (
-                    paste_position
-                        .pipe(
-                            |In(position): In<Option<PastePosition>>,
-                             mut clipboard: ResMut<TestClipboard>,
-                             mut worker: ResMut<PasteWorker>| {
-                                if let (Some(position), Some(image)) =
-                                    (position, clipboard.0.take())
-                                {
-                                    worker.submit(position, image);
-                                }
-                            },
-                        )
-                        .run_if(paste_requested),
+                    |mut requests: MessageReader<PasteImage>,
+                     window: Single<&Window, With<PrimaryWindow>>,
+                     camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
+                     mut clipboard: ResMut<TestClipboard>,
+                     mut worker: ResMut<ImageImportWorker>| {
+                        for request in requests.read() {
+                            if let (Some(position), Some(source)) = (
+                                image_placement(&window, *camera, request.0),
+                                clipboard.0.take(),
+                            ) {
+                                worker.submit(position, source);
+                            }
+                        }
+                    },
+                    import_dropped_files,
                     place_images.in_set(PlaceImages),
                 )
                     .chain()
@@ -443,7 +551,7 @@ mod tests {
         ));
         (
             app,
-            PasteFixture {
+            ImportFixture {
                 requests: jobs,
                 results,
             },
@@ -465,15 +573,21 @@ mod tests {
     }
 
     fn press_paste(app: &mut App, image: Image) {
-        app.world_mut().resource_mut::<TestClipboard>().0 = Some(image);
-        let mut keyboard = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-        keyboard.release(KeyCode::KeyV);
-        keyboard.press(SHORTCUT_MODIFIERS[0]);
-        keyboard.press(KeyCode::KeyV);
+        press_paste_source(app, ImageSource::Clipboard(image));
+    }
+
+    fn press_paste_source(app: &mut App, source: ImageSource) {
+        app.world_mut().resource_mut::<TestClipboard>().0 = Some(source);
+        let window = primary_window(app.world_mut());
+        queue_clipboard_key(app, window, KeyCode::KeyV, true);
         app.update();
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .clear();
+    }
+
+    fn primary_window(world: &mut World) -> Entity {
+        world
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(world)
+            .unwrap()
     }
 
     #[test]
@@ -481,10 +595,10 @@ mod tests {
         let (mut app, paste) = test_app(Window::default(), Transform::IDENTITY, 1.0);
         let first_pixel = [255, 0, 0, 128];
         let second_pixel = [0, 255, 0, 255];
-        app.world_mut().resource_mut::<TestClipboard>().0 = Some(image(1, 1, first_pixel));
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyV);
+        app.world_mut().resource_mut::<TestClipboard>().0 =
+            Some(ImageSource::Clipboard(image(1, 1, first_pixel)));
+        let window = primary_window(app.world_mut());
+        queue_clipboard_key(&mut app, window, KeyCode::KeyV, false);
         app.update();
         assert!(matches!(
             paste.requests.try_recv(),
@@ -493,12 +607,12 @@ mod tests {
 
         press_paste(&mut app, image(1, 1, first_pixel));
         assert_eq!(app.world().resource::<Assets<Image>>().len(), 0);
-        paste.finish_paste();
+        paste.finish_import();
         app.update();
         assert_eq!(app.world().resource::<Assets<Image>>().len(), 1);
 
         press_paste(&mut app, image(1, 1, second_pixel));
-        paste.finish_paste();
+        paste.finish_import();
         app.update();
 
         let world = app.world_mut();
@@ -518,6 +632,88 @@ mod tests {
     }
 
     #[test]
+    fn imports_a_dropped_image_file_at_the_center_of_the_current_view() {
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(50.0, 50.0)));
+        let (mut app, importer) = test_app(window, Transform::from_xyz(30.0, -15.0, 0.0), 0.5);
+        let world = app.world_mut();
+        let window = world
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(world)
+            .unwrap();
+        let pixel = [30, 60, 120, 128];
+        let path = std::env::temp_dir().join(format!("board-drop-test-{}.tmp", Uuid::new_v4()));
+        RgbaImage::from_pixel(8, 4, image::Rgba(pixel))
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+
+        world.write_message(FileDragAndDrop::HoveredFile {
+            window,
+            path_buf: path.clone(),
+        });
+        world.write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: path.clone(),
+        });
+        app.update();
+        importer.finish_import();
+        fs::remove_file(path).unwrap();
+        assert!(matches!(
+            importer.requests.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        app.update();
+
+        let world = app.world_mut();
+        let (sprite, transform) = world
+            .query::<(&Sprite, &Transform)>()
+            .single(world)
+            .unwrap();
+        assert_eq!(sprite.custom_size, Some(Vec2::new(4.0, 2.0)));
+        assert_eq!(transform.translation, Vec3::new(30.0, -15.0, 0.0));
+        let asset = world
+            .resource::<Assets<Image>>()
+            .get(&sprite.image)
+            .unwrap();
+        assert_eq!(&asset.data.as_ref().unwrap()[..4], &pixel);
+    }
+
+    #[test]
+    fn dropped_and_pasted_gifs_keep_the_animation_as_a_shared_asset() {
+        let (mut app, importer) = test_app(Window::default(), Transform::IDENTITY, 1.0);
+        let world = app.world_mut();
+        let window = world
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(world)
+            .unwrap();
+        let bytes = test_gif();
+        let path = std::env::temp_dir().join(format!("board-gif-test-{}.tmp", Uuid::new_v4()));
+        fs::write(&path, &bytes).unwrap();
+        world.write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: path.clone(),
+        });
+        app.update();
+        importer.finish_import();
+        fs::remove_file(path).unwrap();
+        app.update();
+
+        press_paste_source(&mut app, ImageSource::ClipboardGif(bytes));
+        importer.finish_import();
+        app.update();
+
+        let world = app.world_mut();
+        let mut sprites = world.query::<(&BoardImage, &Sprite)>();
+        let mut sprites = sprites.iter(world);
+        let (dropped, dropped_sprite) = sprites.next().unwrap();
+        let (pasted, pasted_sprite) = sprites.next().unwrap();
+        assert!(sprites.next().is_none());
+        assert!(dropped.asset.ends_with(".gif"));
+        assert_eq!(dropped.asset, pasted.asset);
+        assert_eq!(dropped_sprite.image, pasted_sprite.image);
+    }
+
+    #[test]
     fn fits_large_image_inside_the_view_at_the_current_zoom() {
         let mut window = Window {
             resolution: (800, 600).into(),
@@ -530,7 +726,7 @@ mod tests {
         let world = app.world_mut();
         let mut camera = world.query_filtered::<&mut Transform, With<CanvasCamera>>();
         camera.single_mut(world).unwrap().translation.x += 200.0;
-        paste.finish_paste();
+        paste.finish_import();
         app.update();
 
         let world = app.world_mut();
@@ -558,7 +754,7 @@ mod tests {
         let mut images = world.query::<(&BoardImage, &Sprite, &Transform)>();
         let pixel = [40, 50, 80, 128];
         press_paste(&mut app, image(40, 30, pixel));
-        paste.finish_paste();
+        paste.finish_import();
         app.update();
         let (item, sprite, transform) = images.single(app.world()).unwrap();
         let original = (item.id, sprite.custom_size, *transform);

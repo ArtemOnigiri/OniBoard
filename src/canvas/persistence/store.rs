@@ -3,6 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use bevy::{prelude::Image, render::render_resource::TextureFormat};
@@ -10,7 +11,10 @@ use image::{ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::super::images::{ORIGINALS, THUMBNAILS, image_from_rgba, make_thumbnail};
+use super::super::images::{
+    GifAnimation, ORIGINALS, PreviewPixels, THUMBNAILS, image_from_rgba, make_thumbnail,
+    read_gif_bytes, render_texture,
+};
 
 const FORMAT_VERSION: u32 = 1;
 const MANIFEST: &str = "board.json";
@@ -156,6 +160,27 @@ impl BoardDirectory {
         }
     }
 
+    pub(super) fn read_preview(&self, asset: &str, max_size: u32) -> Result<PreviewPixels> {
+        if original_name(asset)?.ends_with(".gif") {
+            let path = self.root.join(asset);
+            require_file(&path)?;
+            let bytes = read_gif_bytes(File::open(path)?)?;
+            let animation = GifAnimation::decode(&bytes, max_size)?;
+            return Ok(PreviewPixels::Gif(Arc::new(animation)));
+        }
+        let (image, is_thumbnail) = self.read_display_image(asset, max_size)?;
+        Ok(PreviewPixels::Static(render_texture(image), is_thumbnail))
+    }
+
+    pub(super) fn write_gif(&self, asset: &str, bytes: &[u8]) -> Result<()> {
+        original_name(asset)?;
+        let path = self.root.join(asset);
+        if !file_exists(&path)? {
+            atomic_write(&path, |file| Ok(file.write_all(bytes)?))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn write_images(
         &self,
         asset: &str,
@@ -247,14 +272,15 @@ fn write_png(path: &Path, image: &Image) -> Result<()> {
 fn original_name(asset: &str) -> io::Result<&str> {
     asset
         .rsplit_once('/')
-        .filter(|&(folder, name)| folder == ORIGINALS && valid_png_name(name))
+        .filter(|&(folder, name)| folder == ORIGINALS && valid_image_name(name))
         .map(|(_, name)| name)
         .ok_or_else(|| invalid(format!("invalid image path: {asset}")))
 }
 
-fn valid_png_name(filename: &str) -> bool {
-    filename.strip_suffix(".png").is_some_and(|name| {
-        !name.is_empty()
+fn valid_image_name(filename: &str) -> bool {
+    filename.rsplit_once('.').is_some_and(|(name, extension)| {
+        matches!(extension, "png" | "gif")
+            && !name.is_empty()
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))

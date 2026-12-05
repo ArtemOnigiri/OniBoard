@@ -8,8 +8,11 @@ use uuid::Uuid;
 
 use super::{
     CanvasCamera, SHORTCUT_MODIFIERS,
-    board_images::{BoardImages, ImageGeometry},
+    board_images::{BoardImages, ImageGeometry, ImageLayers, ImageSnapshot},
+    clipboard::BoardClipboard,
+    cursor_offset,
     history::{GeometryChange, HistoryStep, ImageEdit, ImageHistory},
+    images::PasteImage,
     navigate_canvas,
     quad_tree::Bounds,
     rectangle_outline::RectangleOutline,
@@ -33,6 +36,7 @@ const SELECTION_OUTLINE_THICKNESS: f32 = 2.0;
 const SELECTION_BLUE: Color = Color::srgb_u8(72, 148, 255);
 const MARQUEE_FILL_OPACITY: f32 = 0.18;
 const MIN_SELECTION_LONG_EDGE: f32 = 16.0;
+const PASTE_OFFSET: Vec2 = Vec2::new(24.0, -24.0);
 const SHIFT_KEYS: [KeyCode; 2] = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
 
 pub(super) struct ImageEditingPlugin;
@@ -44,6 +48,8 @@ impl Plugin for ImageEditingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ImageSelection>()
             .init_resource::<ImageHistory>()
+            .init_resource::<BoardClipboard<Vec<ImageSnapshot>>>()
+            .add_message::<PasteImage>()
             .add_systems(Startup, spawn_selection_overlay)
             .add_systems(
                 Update,
@@ -145,6 +151,9 @@ fn edit_images(
     mut images: ResMut<BoardImages>,
     mut selection: ResMut<ImageSelection>,
     mut history: ResMut<ImageHistory>,
+    mut clipboard: ResMut<BoardClipboard<Vec<ImageSnapshot>>>,
+    mut layers: ResMut<ImageLayers>,
+    mut paste_image: MessageWriter<PasteImage>,
     mut local: Local<EditorInput>,
 ) {
     let (window_entity, window, cursor_icon) = *window;
@@ -201,6 +210,36 @@ fn edit_images(
                     }
                     finish_drag(&images, &mut history, &mut selection);
                     match shortcut {
+                        EditShortcut::Copy => {
+                            let mut objects: Vec<_> = selection
+                                .images
+                                .iter()
+                                .filter_map(|&id| images.get(id).cloned())
+                                .collect();
+                            if !objects.is_empty() {
+                                objects.sort_unstable_by(ImageSnapshot::compare_depth);
+                                clipboard.copy(objects);
+                            }
+                        }
+                        EditShortcut::Paste => {
+                            let cursor = pointer.map_or_else(
+                                || cursor_offset(window),
+                                |position| screen_offset(position, viewport.size()),
+                            );
+                            if let Some(objects) = clipboard.read() {
+                                paste_selection(
+                                    objects,
+                                    center + cursor * scale,
+                                    scale,
+                                    &mut images,
+                                    &mut selection,
+                                    &mut layers,
+                                    &mut history,
+                                );
+                            } else {
+                                paste_image.write(PasteImage(cursor));
+                            }
+                        }
                         EditShortcut::Delete => {
                             delete_selection(&mut images, &mut history, &mut selection)
                         }
@@ -236,6 +275,8 @@ fn edit_images(
 }
 
 enum EditShortcut {
+    Copy,
+    Paste,
     Delete,
     History(HistoryStep),
 }
@@ -262,12 +303,56 @@ fn edit_shortcut(
         return None;
     }
     let step = match key {
+        KeyCode::KeyC => return Some(EditShortcut::Copy),
+        KeyCode::KeyV => return Some(EditShortcut::Paste),
         KeyCode::KeyZ if modifiers.any_pressed(SHIFT_KEYS) => HistoryStep::Redo,
         KeyCode::KeyZ => HistoryStep::Undo,
         KeyCode::KeyY if !cfg!(target_os = "macos") => HistoryStep::Redo,
         _ => return None,
     };
     Some(EditShortcut::History(step))
+}
+
+fn paste_selection(
+    objects: &[ImageSnapshot],
+    position: Vec2,
+    scale: f32,
+    images: &mut BoardImages,
+    selection: &mut ImageSelection,
+    layers: &mut ImageLayers,
+    history: &mut ImageHistory,
+) {
+    let Some(bounds) = objects
+        .iter()
+        .map(|object| object.geometry.bounds())
+        .reduce(Bounds::union)
+    else {
+        return;
+    };
+    let center = bounds.center();
+    let mut position = position.as_dvec2();
+    let offset = (PASTE_OFFSET * scale).as_dvec2();
+    if (position - center).abs().max_element() < offset.abs().max_element() {
+        position = center + offset;
+    }
+    let mut copies = objects.to_vec();
+    for copy in &mut copies {
+        let translation = copy.geometry.translation;
+        let relative = translation.truncate().as_dvec2() - center;
+        copy.geometry.translation = (position + relative).as_vec2().extend(translation.z);
+    }
+    if copies.iter().any(|copy| !copy.geometry.is_valid()) {
+        return;
+    }
+
+    selection.images.clear();
+    for copy in &mut copies {
+        copy.id = Uuid::new_v4();
+        copy.geometry.translation.z = layers.next();
+        selection.images.push(copy.id);
+        images.insert(copy.clone());
+    }
+    history.record(ImageEdit::Insert(copies));
 }
 
 fn delete_selection(
@@ -635,11 +720,16 @@ pub(super) mod tests {
 
     use std::sync::Arc;
 
-    use crate::canvas::{board_images::ImageAsset, rectangle_outline::RectangleOutlinePlugin};
+    use crate::canvas::{
+        board_images::ImageAsset,
+        images::{PreparedImage, test_gif},
+        rectangle_outline::RectangleOutlinePlugin,
+    };
 
     fn test_app(scale: f32) -> (App, Entity) {
         let mut app = App::new();
         app.init_resource::<BoardImages>()
+            .init_resource::<ImageLayers>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<ColorMaterial>>()
             .add_message::<WindowEvent>()
@@ -724,6 +814,46 @@ pub(super) mod tests {
                 repeat: false,
                 window,
             }));
+    }
+
+    pub(in crate::canvas) fn queue_clipboard_key(
+        app: &mut App,
+        window: Entity,
+        key_code: KeyCode,
+        with_modifier: bool,
+    ) {
+        let modifier = if cfg!(target_os = "macos") {
+            Key::Super
+        } else {
+            Key::Control
+        };
+        if with_modifier {
+            key(
+                app,
+                window,
+                SHORTCUT_MODIFIERS[0],
+                modifier.clone(),
+                ButtonState::Pressed,
+            );
+        }
+        let logical_key = Key::Character(if key_code == KeyCode::KeyC { "c" } else { "v" }.into());
+        key(
+            app,
+            window,
+            key_code,
+            logical_key.clone(),
+            ButtonState::Pressed,
+        );
+        key(app, window, key_code, logical_key, ButtonState::Released);
+        if with_modifier {
+            key(
+                app,
+                window,
+                SHORTCUT_MODIFIERS[0],
+                modifier,
+                ButtonState::Released,
+            );
+        }
     }
 
     pub(in crate::canvas) fn queue_history_key(app: &mut App, window: Entity, step: HistoryStep) {
@@ -811,6 +941,115 @@ pub(super) mod tests {
             .collect();
         outlines.sort_by(|left, right| left.0.x.total_cmp(&right.0.x));
         outlines
+    }
+
+    #[test]
+    fn copies_a_mixed_selection_as_one_undoable_group_of_independent_objects() {
+        let (mut app, window) = test_app(1.0);
+        app.insert_resource(BoardClipboard::<Vec<ImageSnapshot>>::in_memory());
+        let back = spawn_image(&mut app, 0.0);
+        set_image_position(&mut app, back, Vec2::new(-48.0, 20.0));
+        let front = Uuid::new_v4();
+        let world = app.world_mut();
+        let mut layers = world.resource_mut::<ImageLayers>();
+        layers.next();
+        let gif_depth = layers.next();
+        world.resource_mut::<BoardImages>().insert(ImageSnapshot {
+            id: front,
+            asset: PreparedImage::gif(test_gif(), 256).unwrap().into_asset(),
+            geometry: ImageGeometry {
+                translation: Vec3::new(40.0, -12.0, gif_depth),
+                size: Vec2::new(96.0, 48.0),
+            },
+        });
+
+        point_at(&mut app, window, 275.0, 230.0);
+        click(&mut app, window, ButtonState::Pressed);
+        point_at(&mut app, window, 500.0, 350.0);
+        click(&mut app, window, ButtonState::Released);
+        queue_clipboard_key(&mut app, window, KeyCode::KeyC, true);
+        app.update();
+
+        set_image_position(&mut app, back, Vec2::new(-120.0, 20.0));
+        point_at(&mut app, window, 640.0, 180.0);
+        queue_clipboard_key(&mut app, window, KeyCode::KeyV, true);
+        app.update();
+
+        let world = app.world();
+        let ids = world.resource::<ImageSelection>().images.clone();
+        let [back_copy, front_copy] = ids.as_slice() else {
+            panic!("expected two selected copies");
+        };
+        let board = world.resource::<BoardImages>();
+        assert_eq!(board.iter().count(), 4);
+        for (&id, source, position) in [
+            (back_copy, back, Vec2::new(202.0, 128.0)),
+            (front_copy, front, Vec2::new(290.0, 96.0)),
+        ] {
+            assert_ne!(id, source);
+            let copy = board.get(id).unwrap();
+            let source = board.get(source).unwrap();
+            assert!(Arc::ptr_eq(&copy.asset, &source.asset));
+            assert_eq!(copy.geometry.size, source.geometry.size);
+            assert_eq!(copy.geometry.translation.truncate(), position);
+        }
+        assert!(geometry(world, front).translation.z < geometry(world, *back_copy).translation.z);
+        assert!(
+            geometry(world, *back_copy).translation.z < geometry(world, *front_copy).translation.z
+        );
+
+        queue_history_key(&mut app, window, HistoryStep::Undo);
+        app.update();
+        let board = app.world().resource::<BoardImages>();
+        assert_eq!(board.iter().count(), 2);
+        assert!(ids.iter().all(|&id| board.get(id).is_none()));
+        queue_history_key(&mut app, window, HistoryStep::Redo);
+        app.update();
+        let board = app.world().resource::<BoardImages>();
+        assert_eq!(board.iter().count(), 4);
+        assert!(ids.iter().all(|&id| board.get(id).is_some()));
+    }
+
+    #[test]
+    fn requests_external_image_paste_when_the_system_clipboard_has_changed() {
+        let (mut app, window) = test_app(1.0);
+        app.insert_resource(BoardClipboard::<Vec<ImageSnapshot>>::in_memory());
+        let id = spawn_image(&mut app, 0.0);
+        point_at(&mut app, window, 400.0, 300.0);
+        click(&mut app, window, ButtonState::Pressed);
+        click(&mut app, window, ButtonState::Released);
+        queue_clipboard_key(&mut app, window, KeyCode::KeyC, true);
+        queue_clipboard_key(&mut app, window, KeyCode::KeyV, true);
+        app.update();
+
+        let world = app.world_mut();
+        let duplicate = world.resource::<ImageSelection>().images[0];
+        assert_ne!(duplicate, id);
+        assert_eq!(
+            geometry(world, duplicate).translation.truncate(),
+            PASTE_OFFSET
+        );
+        let mut paste_requests = world.resource::<Messages<PasteImage>>().get_cursor();
+        assert_eq!(
+            paste_requests
+                .read(world.resource::<Messages<PasteImage>>())
+                .count(),
+            0
+        );
+        world
+            .resource_mut::<BoardClipboard<Vec<ImageSnapshot>>>()
+            .replace_with_external_copy();
+
+        queue_clipboard_key(&mut app, window, KeyCode::KeyV, true);
+        app.update();
+        let world = app.world();
+        assert_eq!(world.resource::<BoardImages>().iter().count(), 2);
+        assert_eq!(
+            paste_requests
+                .read(world.resource::<Messages<PasteImage>>())
+                .count(),
+            1
+        );
     }
 
     #[test]

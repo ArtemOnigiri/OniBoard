@@ -1,6 +1,7 @@
 #[cfg(feature = "benchmark")]
 pub(crate) mod benchmark;
 mod board_images;
+mod clipboard;
 mod history;
 mod image_debug;
 mod image_editing;
@@ -40,7 +41,7 @@ impl Plugin for CanvasPlugin {
             .add_plugins((
                 rectangle_outline::RectangleOutlinePlugin,
                 board_images::BoardImagesPlugin,
-                images::ImagePastePlugin,
+                images::ImageImportPlugin,
                 image_editing::ImageEditingPlugin,
                 image_debug::ImageDebugPlugin,
                 persistence::BoardPersistencePlugin,

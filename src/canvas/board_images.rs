@@ -15,7 +15,10 @@ pub(super) use preview::PreviewLoader;
 use super::{
     CanvasCamera,
     image_editing::EditImages,
-    images::{BoardImage, IMAGE_CACHE_KEEP_ALIVE, ImageThumbnail, PendingImage, PlaceImages},
+    images::{
+        BoardImage, GifAnimation, IMAGE_CACHE_KEEP_ALIVE, ImageThumbnail, PendingImage,
+        PlaceImages, PreviewPixels,
+    },
     navigate_canvas,
     quad_tree::{Bounds, QuadTree},
 };
@@ -31,11 +34,11 @@ impl ImageGeometry {
         Rect::from_center_size(self.translation.truncate(), self.size)
     }
 
-    fn bounds(self) -> Bounds {
+    pub(super) fn bounds(self) -> Bounds {
         Bounds::centered(self.translation.truncate(), self.size)
     }
 
-    fn is_valid(self) -> bool {
+    pub(super) fn is_valid(self) -> bool {
         self.translation.is_finite() && self.size.is_finite() && self.size.min_element() > 0.0
     }
 }
@@ -44,8 +47,6 @@ pub(super) struct ImageAsset {
     pub path: String,
     pub pending: Option<PendingImage>,
 }
-
-type PreviewPixels = (Image, bool);
 
 #[derive(Clone)]
 pub(super) struct ImageSnapshot {
@@ -131,11 +132,28 @@ impl BoardImages {
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct SyncVisibleImages;
 
+#[derive(Resource, Default)]
+pub(super) struct ImageLayers(f32);
+
+impl ImageLayers {
+    pub(super) fn next(&mut self) -> f32 {
+        let layer = self.0;
+        self.0 = if layer < 100.0 {
+            (layer + 0.01).min(100.0)
+        } else {
+            // Keep distinct depths on large boards while reserving space for selection overlays.
+            layer.next_up().min(150.0)
+        };
+        layer
+    }
+}
+
 pub(super) struct BoardImagesPlugin;
 
 impl Plugin for BoardImagesPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BoardImages>()
+            .init_resource::<ImageLayers>()
             .init_resource::<BoardView>()
             .add_systems(
                 PreUpdate,
@@ -145,7 +163,11 @@ impl Plugin for BoardImagesPlugin {
             )
             .add_systems(
                 Update,
-                (sync_visible_images, apply_previews)
+                (
+                    sync_visible_images,
+                    apply_previews,
+                    Instant::now.pipe(animate_previews),
+                )
                     .chain()
                     .in_set(SyncVisibleImages)
                     .after(navigate_canvas)
@@ -161,6 +183,7 @@ struct BoardView {
     revision: u64,
     previews: HashMap<String, CachedPreview>,
     next_expiry: Option<Instant>,
+    next_wake: Option<Instant>,
 }
 
 struct CachedPreview {
@@ -177,13 +200,32 @@ enum PreviewState {
 struct PreviewTexture {
     handle: Handle<Image>,
     thumbnail_size: Option<UVec2>,
+    gif: Option<PlayingGif>,
+}
+
+struct PlayingGif {
+    animation: Arc<GifAnimation>,
+    start: Instant,
+    frame: usize,
 }
 
 impl PreviewTexture {
-    fn new((image, is_thumbnail): PreviewPixels, textures: &mut Assets<Image>) -> Self {
-        Self {
-            thumbnail_size: is_thumbnail.then(|| image.size()),
-            handle: textures.add(image),
+    fn new(pixels: PreviewPixels, textures: &mut Assets<Image>) -> Self {
+        match pixels {
+            PreviewPixels::Static(image, is_thumbnail) => Self {
+                thumbnail_size: is_thumbnail.then(|| image.size()),
+                handle: textures.add(image),
+                gif: None,
+            },
+            PreviewPixels::Gif(animation) => Self {
+                thumbnail_size: None,
+                handle: textures.add(animation.first_image()),
+                gif: Some(PlayingGif {
+                    animation,
+                    start: Instant::now(),
+                    frame: 0,
+                }),
+            },
         }
     }
 
@@ -198,31 +240,21 @@ impl PreviewTexture {
 }
 
 impl BoardView {
-    fn update_expiry(&mut self, loader: Option<&PreviewLoader>) {
-        let next_expiry = self
+    fn update_expiry(&mut self) {
+        self.next_expiry = self
             .previews
             .values()
             .filter_map(|entry| entry.expires_at)
             .min();
-        if self.next_expiry != next_expiry {
-            self.next_expiry = next_expiry;
-            if let Some(loader) = loader {
-                loader.wake_at(next_expiry);
-            }
-        }
     }
 }
 
-fn expire_previews(
-    In(now): In<Instant>,
-    mut view: ResMut<BoardView>,
-    loader: Option<Res<PreviewLoader>>,
-) {
+fn expire_previews(In(now): In<Instant>, mut view: ResMut<BoardView>) {
     if view.next_expiry.is_some_and(|deadline| deadline <= now) {
         // Drop the last handles before Bevy tracks unused assets and frees GPU textures.
         view.previews
             .retain(|_, entry| entry.expires_at.is_none_or(|deadline| deadline > now));
-        view.update_expiry(loader.as_deref());
+        view.update_expiry();
     }
 }
 
@@ -303,7 +335,7 @@ fn sync_visible_images(
     if let Some(loader) = loader.as_deref() {
         loader.set_visible(queued);
     }
-    view.update_expiry(loader.as_deref());
+    view.update_expiry();
 
     let mut entering: Vec<_> = visible
         .into_iter()
@@ -374,6 +406,43 @@ fn apply_previews(
     }
 }
 
+fn animate_previews(
+    In(now): In<Instant>,
+    mut view: ResMut<BoardView>,
+    mut textures: ResMut<Assets<Image>>,
+    loader: Option<Res<PreviewLoader>>,
+) {
+    let next_frame = view
+        .previews
+        .values_mut()
+        .filter_map(|entry| {
+            if entry.expires_at.is_some() {
+                return None;
+            }
+            let PreviewState::Ready(texture) = &mut entry.state else {
+                return None;
+            };
+            let gif = texture.gif.as_mut()?;
+            let (frame, deadline) = gif.animation.frame_at(gif.start, now);
+            if gif.frame != frame
+                && let Some(mut image) = textures.get_mut(&texture.handle)
+                && let Some(pixels) = image.data.as_mut()
+            {
+                pixels.copy_from_slice(gif.animation.pixels(frame));
+                gif.frame = frame;
+            }
+            deadline
+        })
+        .min();
+    let next_wake = view.next_expiry.into_iter().chain(next_frame).min();
+    if view.next_wake != next_wake {
+        view.next_wake = next_wake;
+        if let Some(loader) = loader {
+            loader.wake_at(next_wake);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -381,8 +450,50 @@ mod tests {
     use bevy::asset::AssetPlugin;
 
     use super::*;
-    use crate::canvas::images::ImagePixels;
+    use crate::canvas::images::{ImagePixels, test_gif};
     use std::sync::Mutex;
+
+    #[test]
+    fn advances_and_loops_visible_gifs_using_their_frame_delays() {
+        let animation = Arc::new(GifAnimation::decode(&test_gif(), 1024).unwrap());
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        let texture = PreviewTexture::new(
+            PreviewPixels::Gif(animation),
+            &mut world.resource_mut::<Assets<Image>>(),
+        );
+        let handle = texture.handle.clone();
+        let start = texture.gif.as_ref().unwrap().start;
+        let mut view = BoardView::default();
+        view.previews.insert(
+            "animation".into(),
+            CachedPreview {
+                state: PreviewState::Ready(texture),
+                expires_at: None,
+            },
+        );
+        world.insert_resource(view);
+
+        for (elapsed, pixel, next_frame) in [
+            (39, [255, 0, 0, 255], 40),
+            (40, [0, 255, 0, 255], 150),
+            (149, [0, 255, 0, 255], 150),
+            (150, [255, 0, 0, 255], 190),
+        ] {
+            world
+                .run_system_cached_with(animate_previews, start + Duration::from_millis(elapsed))
+                .unwrap();
+            let textures = world.resource::<Assets<Image>>();
+            assert_eq!(
+                &textures.get(&handle).unwrap().data.as_ref().unwrap()[..4],
+                &pixel
+            );
+            assert_eq!(
+                world.resource::<BoardView>().next_wake,
+                Some(start + Duration::from_millis(next_frame))
+            );
+        }
+    }
 
     #[test]
     fn only_intersecting_images_have_sprites_and_entering_respects_current_geometry() {
@@ -418,7 +529,7 @@ mod tests {
                     geometry,
                     asset: Arc::new(ImageAsset {
                         path: id.to_string(),
-                        pending: Some(Arc::new(Mutex::new(Some(ImagePixels {
+                        pending: Some(Arc::new(Mutex::new(Some(ImagePixels::Static {
                             original: Image::default(),
                             thumbnail: None,
                             prepared_preview: Some(Image::default()),

@@ -14,7 +14,7 @@ pub(super) struct ImageHistory {
 }
 
 pub(super) enum ImageEdit {
-    Insert(ImageSnapshot),
+    Insert(Vec<ImageSnapshot>),
     Delete(Vec<ImageSnapshot>),
     Geometry(Vec<GeometryChange>),
 }
@@ -61,18 +61,14 @@ impl ImageHistory {
 impl ImageEdit {
     fn apply(&self, images: &mut BoardImages, step: HistoryStep) {
         match (self, step) {
-            (Self::Insert(snapshot), HistoryStep::Redo) => {
-                images.insert(snapshot.clone());
-            }
-            (Self::Insert(snapshot), HistoryStep::Undo) => {
-                images.remove(snapshot.id);
-            }
-            (Self::Delete(snapshots), HistoryStep::Undo) => {
+            (Self::Insert(snapshots), HistoryStep::Redo)
+            | (Self::Delete(snapshots), HistoryStep::Undo) => {
                 for snapshot in snapshots {
                     images.insert(snapshot.clone());
                 }
             }
-            (Self::Delete(snapshots), HistoryStep::Redo) => {
+            (Self::Insert(snapshots), HistoryStep::Undo)
+            | (Self::Delete(snapshots), HistoryStep::Redo) => {
                 for snapshot in snapshots {
                     images.remove(snapshot.id);
                 }

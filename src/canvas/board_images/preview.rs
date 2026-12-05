@@ -8,8 +8,8 @@ use std::{
 
 use bevy::prelude::*;
 
-use super::{ImageAsset, PreviewPixels};
-use crate::canvas::images::render_texture;
+use super::ImageAsset;
+use crate::canvas::images::{ImagePixels, PreviewPixels, render_texture};
 
 type PreviewResult = Result<PreviewPixels, Box<dyn std::error::Error + Send + Sync>>;
 type Completed = (String, PreviewResult);
@@ -130,16 +130,18 @@ fn load_preview(asset: &ImageAsset, read: &impl Fn(&str) -> PreviewResult) -> Pr
             if let Some(prepared) = pixels.take_prepared_preview() {
                 return Ok(prepared);
             }
-            let is_thumbnail = pixels.thumbnail.is_some();
-            let image = pixels
-                .thumbnail
-                .as_ref()
-                .unwrap_or(&pixels.original)
-                .clone();
-            drop(pending);
-            return Ok((render_texture(image), is_thumbnail));
+            if let ImagePixels::Static {
+                original,
+                thumbnail,
+                ..
+            } = pixels
+            {
+                let is_thumbnail = thumbnail.is_some();
+                let image = thumbnail.as_ref().unwrap_or(original).clone();
+                drop(pending);
+                return Ok(PreviewPixels::Static(render_texture(image), is_thumbnail));
+            }
         }
     }
-    let (image, is_thumbnail) = read(&asset.path)?;
-    Ok((render_texture(image), is_thumbnail))
+    read(&asset.path)
 }

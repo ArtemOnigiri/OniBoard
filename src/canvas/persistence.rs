@@ -12,10 +12,11 @@ use std::{
 
 use super::{
     board_images::{
-        BoardImages, ImageAsset, ImageGeometry, ImageSnapshot, PreviewLoader, SyncVisibleImages,
+        BoardImages, ImageAsset, ImageGeometry, ImageLayers, ImageSnapshot, PreviewLoader,
+        SyncVisibleImages,
     },
     image_editing::ImageSelection,
-    images::{ImageLayers, PendingImage},
+    images::{ImagePixels, PendingImage},
     window_waker,
 };
 use bevy::{
@@ -264,7 +265,7 @@ fn start_preview_loader(
         let directory = directory
             .as_ref()
             .ok_or_else(|| io::Error::other("board directory unavailable"))?;
-        directory.read_display_image(asset, max_size)
+        directory.read_preview(asset, max_size)
     };
     match PreviewLoader::start(read, window_waker(proxy)) {
         Ok(loader) => commands.insert_resource(loader),
@@ -366,10 +367,18 @@ fn write_board(
     }
     for (path, pending) in images {
         let mut pending = pending.lock().unwrap();
-        if let Some(pixels) = pending.as_ref() {
-            directory.write_images(&path, &pixels.original, pixels.thumbnail.as_ref())?;
-            *pending = None;
+        match pending.as_ref() {
+            Some(ImagePixels::Static {
+                original,
+                thumbnail,
+                ..
+            }) => {
+                directory.write_images(&path, original, thumbnail.as_ref())?;
+            }
+            Some(ImagePixels::Gif { bytes, .. }) => directory.write_gif(&path, bytes)?,
+            None => continue,
         }
+        *pending = None;
     }
     directory.write_document(&document)?;
     *saved = document;
@@ -424,7 +433,7 @@ mod tests {
         board_images::BoardImagesPlugin,
         history::HistoryStep,
         image_editing::{ImageEditingPlugin, tests::queue_history_key},
-        images::{BoardImage, ORIGINALS, PreparedImage, THUMBNAILS},
+        images::{BoardImage, ORIGINALS, PreparedImage, THUMBNAILS, test_gif},
     };
 
     struct TestDirectory(PathBuf);
@@ -453,7 +462,6 @@ mod tests {
             .init_asset::<Image>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<ColorMaterial>>()
-            .init_resource::<ImageLayers>()
             .insert_resource(BoardPath {
                 root: Some(root.to_owned()),
                 read_only: false,
@@ -587,6 +595,45 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
             app.update();
         }
+    }
+
+    #[test]
+    fn saves_original_gif_bytes_and_loads_the_animation_after_reopening() {
+        let directory = TestDirectory::new();
+        let (mut app, window) = test_app(&directory.0);
+        let bytes = test_gif();
+        let asset = PreparedImage::gif(bytes.clone(), 1024)
+            .unwrap()
+            .into_asset();
+        let path = asset.path.clone();
+        let id = Uuid::new_v4();
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .insert(ImageSnapshot {
+                id,
+                asset,
+                geometry: ImageGeometry {
+                    translation: Vec3::ZERO,
+                    size: Vec2::new(120.0, 60.0),
+                },
+            });
+        flush(&mut app, window);
+        drop(app);
+        assert_eq!(fs::read(directory.0.join(&path)).unwrap(), bytes);
+
+        let (mut app, _) = test_app(&directory.0);
+        assert_eq!(board_image(&app, id).asset.path, path);
+        wait_for_previews(&mut app);
+        let world = app.world_mut();
+        let (image, sprite) = world
+            .query::<(&BoardImage, &Sprite)>()
+            .single(world)
+            .unwrap();
+        assert!(image.thumbnail.is_none());
+        let textures = world.resource::<Assets<Image>>();
+        let texture = textures.get(&sprite.image).unwrap();
+        assert_eq!(texture.size(), UVec2::new(2, 1));
+        assert!(texture.asset_usage.contains(RenderAssetUsages::MAIN_WORLD));
     }
 
     #[test]

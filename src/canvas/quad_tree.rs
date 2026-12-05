@@ -33,6 +33,17 @@ impl Bounds {
         }
     }
 
+    pub(super) fn union(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    pub(super) fn center(self) -> DVec2 {
+        (self.min + self.max) * 0.5
+    }
+
     pub(super) fn overlaps(self, other: Self) -> bool {
         self.min.cmplt(other.max).all() && other.min.cmplt(self.max).all()
     }
