@@ -1,15 +1,17 @@
 use bevy::{
-    ecs::system::SystemState,
     input::{ButtonState, keyboard::KeyboardInput},
     prelude::*,
     window::{CursorIcon, PrimaryWindow, SystemCursorIcon, WindowEvent},
 };
 
+use uuid::Uuid;
+
 use super::{
     CanvasCamera, SHORTCUT_MODIFIERS,
-    history::{GeometryChange, HistoryStep, ImageEdit, ImageGeometry, ImageHistory, ImageSnapshot},
-    images::BoardImage,
+    board_images::{BoardImages, ImageGeometry},
+    history::{GeometryChange, HistoryStep, ImageEdit, ImageHistory},
     navigate_canvas,
+    quad_tree::Bounds,
     rectangle_outline::RectangleOutline,
     screen_offset,
 };
@@ -25,6 +27,8 @@ const HANDLE_HIT_RADIUS: f32 = 8.0;
 const HANDLE_OUTLINE: f32 = 1.25;
 const HANDLE_DEPTH: f32 = 200.0;
 const SELECTION_OUTLINE_DEPTH: f32 = HANDLE_DEPTH - 1.0;
+const MARQUEE_OUTLINE_DEPTH: f32 = SELECTION_OUTLINE_DEPTH - 1.0;
+const MEMBER_OUTLINE_DEPTH: f32 = MARQUEE_OUTLINE_DEPTH - 0.5;
 const SELECTION_OUTLINE_THICKNESS: f32 = 2.0;
 const SELECTION_BLUE: Color = Color::srgb_u8(72, 148, 255);
 const MARQUEE_FILL_OPACITY: f32 = 0.18;
@@ -43,7 +47,11 @@ impl Plugin for ImageEditingPlugin {
             .add_systems(Startup, spawn_selection_overlay)
             .add_systems(
                 Update,
-                (edit_images.in_set(EditImages), sync_selection_overlay)
+                (
+                    edit_images.in_set(EditImages),
+                    sync_selection_overlay,
+                    sync_member_outlines,
+                )
                     .chain()
                     .after(navigate_canvas),
             );
@@ -52,7 +60,7 @@ impl Plugin for ImageEditingPlugin {
 
 #[derive(Resource, Default)]
 pub(super) struct ImageSelection {
-    images: Vec<Entity>,
+    images: Vec<Uuid>,
     drag: Option<Drag>,
 }
 
@@ -61,11 +69,11 @@ impl ImageSelection {
         matches!(self.drag, Some(Drag::Transform(_)))
     }
 
-    fn bounds(&self, bounds_of: impl FnMut(Entity) -> Option<Rect>) -> Option<Rect> {
+    fn bounds(&self, images: &BoardImages) -> Option<Rect> {
         self.images
             .iter()
             .copied()
-            .filter_map(bounds_of)
+            .filter_map(|id| images.get(id).map(|image| image.geometry.rect()))
             .reduce(|bounds, image| bounds.union(image))
     }
 
@@ -86,6 +94,18 @@ struct ResizeHandle(Vec2);
 struct ImageSelectionOutline;
 
 #[derive(Component)]
+struct SelectionMemberOutline;
+
+#[derive(Resource)]
+struct SelectionOutlineAssets {
+    rectangle: Handle<Mesh>,
+    blue: Handle<ColorMaterial>,
+}
+
+#[derive(Component)]
+struct MarqueeOutline;
+
+#[derive(Component)]
 struct MarqueeFill;
 
 enum Drag {
@@ -96,7 +116,7 @@ enum Drag {
 struct ImageDrag {
     kind: DragKind,
     start: Vec2,
-    images: Vec<(Entity, ImageGeometry)>,
+    images: Vec<(Uuid, ImageGeometry)>,
 }
 
 #[derive(Clone, Copy)]
@@ -111,36 +131,22 @@ enum DragKind {
     },
 }
 
-type EditableImages = QueryState<(
-    Entity,
-    &'static BoardImage,
-    &'static mut Transform,
-    &'static mut Sprite,
-)>;
-
-type EditingInput<'w, 's> = (
-    Single<'w, 's, (Entity, &'static Window, Option<&'static CursorIcon>), With<PrimaryWindow>>,
-    Single<'w, 's, (&'static Transform, &'static Projection), With<CanvasCamera>>,
-    MessageReader<'w, 's, WindowEvent>,
-);
-
 #[derive(Default)]
 struct EditorInput {
     pointer: Option<Vec2>,
     modifiers: ButtonInput<KeyCode>,
-    events: Vec<WindowEvent>,
 }
 
-// Apply edits in input order, including history actions that spawn or despawn entities.
 fn edit_images(
-    world: &mut World,
-    input: &mut SystemState<EditingInput>,
-    images: &mut EditableImages,
+    mut commands: Commands,
+    window: Single<(Entity, &Window, Option<&CursorIcon>), With<PrimaryWindow>>,
+    camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
+    mut events: MessageReader<WindowEvent>,
+    mut images: ResMut<BoardImages>,
+    mut selection: ResMut<ImageSelection>,
+    mut history: ResMut<ImageHistory>,
     mut local: Local<EditorInput>,
 ) {
-    let Ok((window, camera, mut events)) = input.get_mut(world) else {
-        return;
-    };
     let (window_entity, window, cursor_icon) = *window;
     let (camera_transform, Projection::Orthographic(projection)) = *camera else {
         return;
@@ -151,96 +157,82 @@ fn edit_images(
     let cursor_icon = cursor_icon.and_then(CursorIcon::as_system).copied();
     let center = camera_transform.translation.truncate();
     let to_world = |point| center + screen_offset(point, viewport.size()) * scale;
+    let EditorInput { pointer, modifiers } = &mut *local;
 
-    let EditorInput {
-        pointer,
-        modifiers,
-        events: buffered,
-    } = &mut *local;
-    buffered.extend(
-        events
-            .read()
-            .filter(|event| match event {
-                WindowEvent::CursorMoved(event) => event.window == window_entity,
-                WindowEvent::CursorLeft(event) => event.window == window_entity,
-                WindowEvent::WindowFocused(event) => event.window == window_entity,
-                WindowEvent::MouseButtonInput(event) => {
-                    event.window == window_entity && event.button == MouseButton::Left
+    for event in events.read() {
+        match event {
+            WindowEvent::CursorMoved(event) if event.window == window_entity => {
+                *pointer = Some(event.position);
+            }
+            WindowEvent::CursorLeft(event) if event.window == window_entity => {
+                if let Some(position) = pointer.take() {
+                    apply_drag(&mut images, &mut selection, to_world(position));
                 }
-                WindowEvent::KeyboardInput(event) => event.window == window_entity,
-                _ => false,
-            })
-            .cloned(),
-    );
-
-    world.resource_scope(|world, mut selection: Mut<ImageSelection>| {
-        for event in buffered.drain(..) {
-            match event {
-                WindowEvent::CursorMoved(event) => *pointer = Some(event.position),
-                WindowEvent::CursorLeft(_) => {
-                    if let Some(position) = pointer.take() {
-                        apply_drag(world, images, &mut selection, to_world(position));
-                    }
-                }
-                WindowEvent::WindowFocused(event) if !event.focused => {
-                    modifiers.reset_all();
-                    finish_drag(world, images, &mut selection);
-                }
-                WindowEvent::MouseButtonInput(event) => match event.state {
+            }
+            WindowEvent::WindowFocused(event)
+                if event.window == window_entity && !event.focused =>
+            {
+                modifiers.reset_all();
+                finish_drag(&images, &mut history, &mut selection);
+            }
+            WindowEvent::MouseButtonInput(event)
+                if event.window == window_entity && event.button == MouseButton::Left =>
+            {
+                match event.state {
                     ButtonState::Pressed => {
                         if focused && let Some(position) = pointer.filter(|p| viewport.contains(*p))
                         {
-                            finish_drag(world, images, &mut selection);
-                            begin_drag(world, images, &mut selection, to_world(position), scale);
+                            finish_drag(&images, &mut history, &mut selection);
+                            begin_drag(&images, &mut selection, to_world(position), scale);
                         }
                     }
                     ButtonState::Released => {
                         if let Some(position) = *pointer {
-                            apply_drag(world, images, &mut selection, to_world(position));
+                            apply_drag(&mut images, &mut selection, to_world(position));
                         }
-                        finish_drag(world, images, &mut selection);
+                        finish_drag(&images, &mut history, &mut selection);
                     }
-                },
-                WindowEvent::KeyboardInput(event) if focused => {
-                    if let Some(shortcut) = edit_shortcut(&event, modifiers) {
-                        if let Some(position) = *pointer {
-                            apply_drag(world, images, &mut selection, to_world(position));
+                }
+            }
+            WindowEvent::KeyboardInput(event) if event.window == window_entity && focused => {
+                if let Some(shortcut) = edit_shortcut(event, modifiers) {
+                    if let Some(position) = *pointer {
+                        apply_drag(&mut images, &mut selection, to_world(position));
+                    }
+                    finish_drag(&images, &mut history, &mut selection);
+                    match shortcut {
+                        EditShortcut::Delete => {
+                            delete_selection(&mut images, &mut history, &mut selection)
                         }
-                        finish_drag(world, images, &mut selection);
-                        match shortcut {
-                            EditShortcut::Delete => delete_selection(world, images, &mut selection),
-                            EditShortcut::History(step) => {
-                                ImageHistory::step(world, step);
-                                selection
-                                    .images
-                                    .retain(|&entity| world.get::<BoardImage>(entity).is_some());
-                            }
+                        EditShortcut::History(step) => {
+                            history.step(&mut images, step);
+                            selection.images.retain(|&id| images.get(id).is_some());
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
+    }
 
-        if !focused {
-            modifiers.reset_all();
-            finish_drag(world, images, &mut selection);
-        }
-        if let Some(position) = *pointer {
-            apply_drag(world, images, &mut selection, to_world(position));
-        }
+    if !focused {
+        modifiers.reset_all();
+        finish_drag(&images, &mut history, &mut selection);
+    }
+    if let Some(position) = *pointer {
+        apply_drag(&mut images, &mut selection, to_world(position));
+    }
 
-        let icon = pointer
-            .filter(|p| focused && viewport.contains(*p))
-            .map_or(SystemCursorIcon::Default, |position| {
-                cursor_at(world, images, &selection, to_world(position), scale)
-            });
-        if cursor_icon != Some(icon) {
-            world
-                .entity_mut(window_entity)
-                .insert(CursorIcon::from(icon));
-        }
-    });
+    let icon = pointer
+        .filter(|p| focused && viewport.contains(*p))
+        .map_or(SystemCursorIcon::Default, |position| {
+            cursor_at(&images, &selection, to_world(position), scale)
+        });
+    if cursor_icon != Some(icon) {
+        commands
+            .entity(window_entity)
+            .insert(CursorIcon::from(icon));
+    }
 }
 
 enum EditShortcut {
@@ -279,70 +271,43 @@ fn edit_shortcut(
 }
 
 fn delete_selection(
-    world: &mut World,
-    images: &mut EditableImages,
+    images: &mut BoardImages,
+    history: &mut ImageHistory,
     selection: &mut ImageSelection,
 ) {
-    let mut deleted = Vec::with_capacity(selection.images.len());
-    for entity in selection.images.drain(..) {
-        let Ok((_, image, transform, sprite)) = images.get(world, entity) else {
-            continue;
-        };
-        deleted.push(ImageSnapshot {
-            image: image.clone(),
-            transform: *transform,
-            sprite: sprite.clone(),
-        });
-        world.despawn(entity);
-    }
+    let deleted: Vec<_> = selection
+        .images
+        .drain(..)
+        .filter_map(|id| images.remove(id))
+        .collect();
     if !deleted.is_empty() {
-        world
-            .resource_mut::<ImageHistory>()
-            .record(ImageEdit::Delete(deleted));
+        history.record(ImageEdit::Delete(deleted));
     }
 }
 
-fn finish_drag(world: &mut World, images: &mut EditableImages, selection: &mut ImageSelection) {
-    let area = selection.marquee_bounds();
-    let drag = selection.drag.take();
-    if let Some(area) = area {
-        selection.images.extend(
-            images
-                .iter(world)
-                .filter_map(|(entity, _, transform, sprite)| {
-                    let bounds = image_bounds(transform, sprite)?;
-                    (bounds.min.cmple(area.max).all() && area.min.cmple(bounds.max).all())
-                        .then_some(entity)
-                }),
-        );
-        return;
-    }
-    let Some(Drag::Transform(drag)) = drag else {
+fn finish_drag(images: &BoardImages, history: &mut ImageHistory, selection: &mut ImageSelection) {
+    let Some(Drag::Transform(drag)) = selection.drag.take() else {
         return;
     };
     let changes: Vec<_> = drag
         .images
         .into_iter()
-        .filter_map(|(entity, before)| {
-            let (_, image, transform, sprite) = images.get(world, entity).ok()?;
-            let after = ImageGeometry::read(transform, sprite);
+        .filter_map(|(id, before)| {
+            let after = images.get(id)?.geometry;
             (before != after).then_some(GeometryChange {
-                image: image.id,
+                image: id,
                 before,
                 after,
             })
         })
         .collect();
     if !changes.is_empty() {
-        world
-            .resource_mut::<ImageHistory>()
-            .record(ImageEdit::Geometry(changes));
+        history.record(ImageEdit::Geometry(changes));
     }
 }
 
 fn cursor_at(
-    world: &World,
-    images: &mut EditableImages,
+    images: &BoardImages,
     selection: &ImageSelection,
     point: Vec2,
     scale: f32,
@@ -351,34 +316,17 @@ fn cursor_at(
         Some(Drag::Marquee { .. }) => SystemCursorIcon::Crosshair,
         Some(Drag::Transform(drag)) => match drag.kind {
             DragKind::Resize { corner, .. } => resize_cursor(corner),
-            DragKind::Move => SystemCursorIcon::Grabbing,
+            DragKind::Move => SystemCursorIcon::Default,
         },
-        None => {
-            let Some(bounds) = selection_bounds(world, images, selection) else {
-                return SystemCursorIcon::Default;
-            };
-            if let Some(corner) = corner_at(bounds, point, scale) {
-                resize_cursor(corner)
-            } else if bounds.contains(point)
-                && image_at(world, images, point)
-                    .is_some_and(|entity| selection.images.contains(&entity))
-            {
-                SystemCursorIcon::Grab
-            } else {
-                SystemCursorIcon::Default
-            }
-        }
+        None => selection
+            .bounds(images)
+            .and_then(|bounds| corner_at(bounds, point, scale))
+            .map_or(SystemCursorIcon::Default, resize_cursor),
     }
 }
 
-fn begin_drag(
-    world: &World,
-    images: &mut EditableImages,
-    selection: &mut ImageSelection,
-    point: Vec2,
-    scale: f32,
-) {
-    let kind = if let Some(bounds) = selection_bounds(world, images, selection)
+fn begin_drag(images: &BoardImages, selection: &mut ImageSelection, point: Vec2, scale: f32) {
+    let kind = if let Some(bounds) = selection.bounds(images)
         && let Some(corner) = corner_at(bounds, point, scale)
     {
         let diagonal = bounds.size() * corner;
@@ -389,7 +337,7 @@ fn begin_drag(
             offset: corner_position(bounds, corner) - point,
             min_scale: (MIN_SELECTION_LONG_EDGE * scale / bounds.size().max_element()).min(1.0),
         }
-    } else if let Some(entity) = image_at(world, images, point) {
+    } else if let Some(entity) = image_at(images, point) {
         if !selection.images.contains(&entity) {
             selection.images.clear();
             selection.images.push(entity);
@@ -407,10 +355,7 @@ fn begin_drag(
     let original_geometry = selection
         .images
         .iter()
-        .filter_map(|&entity| {
-            let (_, _, transform, sprite) = images.get(world, entity).ok()?;
-            Some((entity, ImageGeometry::read(transform, sprite)))
-        })
+        .filter_map(|&id| images.get(id).map(|image| (id, image.geometry)))
         .collect();
     selection.drag = Some(Drag::Transform(ImageDrag {
         kind,
@@ -419,15 +364,19 @@ fn begin_drag(
     }));
 }
 
-fn apply_drag(
-    world: &mut World,
-    images: &mut EditableImages,
-    selection: &mut ImageSelection,
-    point: Vec2,
-) {
+fn apply_drag(images: &mut BoardImages, selection: &mut ImageSelection, point: Vec2) {
     let drag = match &mut selection.drag {
         Some(Drag::Marquee { end, .. }) => {
             *end = point;
+            selection.images.clear();
+            if let Some(area) = selection.marquee_bounds() {
+                selection.images.extend(
+                    images
+                        .query(Bounds::from_rect(area))
+                        .into_iter()
+                        .map(|image| image.id),
+                );
+            }
             return;
         }
         Some(Drag::Transform(drag)) => drag,
@@ -449,46 +398,25 @@ fn apply_drag(
             (anchor, scale, Vec2::ZERO)
         }
     };
-    for &(entity, before) in &drag.images {
-        let Ok((_, _, transform, sprite)) = images.get_mut(world, entity) else {
-            continue;
-        };
+    for &(id, before) in &drag.images {
         let center = before.translation.truncate();
         let center = center + (center - anchor) * (scale - 1.0) + offset;
-        ImageGeometry {
-            translation: center.extend(before.translation.z),
-            size: before.size.map(|size| size * scale),
-        }
-        .apply(transform, sprite);
+        images.set_geometry(
+            id,
+            ImageGeometry {
+                translation: center.extend(before.translation.z),
+                size: before.size * scale,
+            },
+        );
     }
 }
 
-fn selection_bounds(
-    world: &World,
-    images: &mut EditableImages,
-    selection: &ImageSelection,
-) -> Option<Rect> {
-    selection.bounds(|entity| {
-        let (_, _, transform, sprite) = images.get(world, entity).ok()?;
-        image_bounds(transform, sprite)
-    })
-}
-
-fn image_at(world: &World, images: &mut EditableImages, point: Vec2) -> Option<Entity> {
+fn image_at(images: &BoardImages, point: Vec2) -> Option<Uuid> {
     images
-        .iter(world)
-        .filter(|(_, _, transform, sprite)| {
-            image_bounds(transform, sprite).is_some_and(|bounds| bounds.contains(point))
-        })
-        .max_by(|left, right| left.2.translation.z.total_cmp(&right.2.translation.z))
-        .map(|(entity, _, _, _)| entity)
-}
-
-fn image_bounds(transform: &Transform, sprite: &Sprite) -> Option<Rect> {
-    Some(Rect::from_center_size(
-        transform.translation.truncate(),
-        sprite.custom_size?,
-    ))
+        .query(Bounds::centered(point, Vec2::ZERO))
+        .into_iter()
+        .max_by(|left, right| left.compare_depth(right))
+        .map(|image| image.id)
 }
 
 fn corner_position(bounds: Rect, corner: Vec2) -> Vec2 {
@@ -528,20 +456,20 @@ fn spawn_selection_overlay(
     mut materials: ResMut<Assets<ColorMaterial>>,
 ) {
     let rectangle = meshes.add(Rectangle::new(1.0, 1.0));
-    RectangleOutline::spawn(
-        &mut commands,
-        rectangle.clone(),
-        materials.add(SELECTION_BLUE),
-    )
-    .insert(ImageSelectionOutline)
-    .with_child((
-        MarqueeFill,
-        Mesh2d(rectangle),
-        MeshMaterial2d(materials.add(SELECTION_BLUE.with_alpha(MARQUEE_FILL_OPACITY))),
-        Transform::from_xyz(0.0, 0.0, -1.0),
-        Visibility::Hidden,
-        Pickable::IGNORE,
-    ));
+    let blue = materials.add(SELECTION_BLUE);
+    RectangleOutline::spawn(&mut commands, rectangle.clone(), blue.clone())
+        .insert(ImageSelectionOutline);
+    RectangleOutline::spawn(&mut commands, rectangle.clone(), blue.clone())
+        .insert(MarqueeOutline)
+        .with_child((
+            MarqueeFill,
+            Mesh2d(rectangle.clone()),
+            MeshMaterial2d(materials.add(SELECTION_BLUE.with_alpha(MARQUEE_FILL_OPACITY))),
+            Transform::from_xyz(0.0, 0.0, -1.0),
+            Visibility::Hidden,
+            Pickable::IGNORE,
+        ));
+    commands.insert_resource(SelectionOutlineAssets { rectangle, blue });
 
     let circle = meshes.add(Circle::new(1.0));
     let outline = materials.add(Color::BLACK);
@@ -570,13 +498,17 @@ fn spawn_selection_overlay(
 fn sync_selection_overlay(
     selection: Res<ImageSelection>,
     camera: Single<&Projection, With<CanvasCamera>>,
-    images: Query<(&Transform, &Sprite), With<BoardImage>>,
-    mut handles: Query<(&ResizeHandle, &mut Transform, &mut Visibility), Without<BoardImage>>,
-    outline: Single<
-        (&mut RectangleOutline, &mut Transform, &mut Visibility),
+    images: Res<BoardImages>,
+    mut handles: Query<(&ResizeHandle, &mut Transform, &mut Visibility)>,
+    mut outlines: Query<
         (
-            With<ImageSelectionOutline>,
-            Without<BoardImage>,
+            Has<MarqueeOutline>,
+            &mut RectangleOutline,
+            &mut Transform,
+            &mut Visibility,
+        ),
+        (
+            Or<(With<ImageSelectionOutline>, With<MarqueeOutline>)>,
             Without<ResizeHandle>,
         ),
     >,
@@ -584,34 +516,34 @@ fn sync_selection_overlay(
         (&mut Transform, &mut Visibility),
         (
             With<MarqueeFill>,
-            Without<BoardImage>,
             Without<ResizeHandle>,
-            Without<ImageSelectionOutline>,
+            Without<RectangleOutline>,
         ),
     >,
 ) {
     let Projection::Orthographic(projection) = *camera else {
         return;
     };
-    let bounds = selection.bounds(|entity| {
-        let (transform, sprite) = images.get(entity).ok()?;
-        image_bounds(transform, sprite)
-    });
+    let bounds = selection.bounds(&images);
     let radius = HANDLE_RADIUS * projection.scale;
-    let (mut outline, mut transform, mut visibility) = outline.into_inner();
     let marquee = selection.marquee_bounds();
 
-    if let Some(bounds) = marquee.or(bounds) {
-        outline.set_if_neq(RectangleOutline {
-            size: bounds.size(),
-            thickness: SELECTION_OUTLINE_THICKNESS * projection.scale,
-        });
-        transform.set_if_neq(Transform::from_translation(
-            bounds.center().extend(SELECTION_OUTLINE_DEPTH),
-        ));
-        visibility.set_if_neq(Visibility::Visible);
-    } else {
-        visibility.set_if_neq(Visibility::Hidden);
+    for (is_marquee, mut outline, mut transform, mut visibility) in &mut outlines {
+        let (area, depth) = if is_marquee {
+            (marquee, MARQUEE_OUTLINE_DEPTH)
+        } else {
+            (bounds, SELECTION_OUTLINE_DEPTH)
+        };
+        if let Some(area) = area {
+            outline.set_if_neq(RectangleOutline {
+                size: area.size(),
+                thickness: SELECTION_OUTLINE_THICKNESS * projection.scale,
+            });
+            transform.set_if_neq(Transform::from_translation(area.center().extend(depth)));
+            visibility.set_if_neq(Visibility::Visible);
+        } else {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
     }
 
     let (fill_transform, mut fill_visibility) = fill.into_inner();
@@ -626,8 +558,9 @@ fn sync_selection_overlay(
         fill_visibility.set_if_neq(Visibility::Hidden);
     }
 
+    let handle_bounds = bounds.filter(|_| !matches!(selection.drag, Some(Drag::Marquee { .. })));
     for (handle, mut transform, mut visibility) in &mut handles {
-        if let Some(bounds) = bounds {
+        if let Some(bounds) = handle_bounds {
             transform.set_if_neq(
                 Transform::from_translation(corner_position(bounds, handle.0).extend(HANDLE_DEPTH))
                     .with_scale(Vec3::new(radius, radius, 1.0)),
@@ -639,6 +572,59 @@ fn sync_selection_overlay(
     }
 }
 
+fn sync_member_outlines(
+    mut commands: Commands,
+    selection: Res<ImageSelection>,
+    assets: Res<SelectionOutlineAssets>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
+    images: Res<BoardImages>,
+    mut outlines: Query<
+        (Entity, &mut RectangleOutline, &mut Transform),
+        (With<SelectionMemberOutline>, Without<CanvasCamera>),
+    >,
+) {
+    let (camera, Projection::Orthographic(projection)) = *camera else {
+        return;
+    };
+    let selected = if selection.images.len() > 1 {
+        selection.images.as_slice()
+    } else {
+        &[]
+    };
+    let thickness = projection.scale / window.scale_factor();
+    let viewport = Rect::from_center_size(
+        camera.translation.truncate(),
+        window.size() * projection.scale,
+    );
+    let mut outlines = outlines.iter_mut();
+    for area in selected.iter().filter_map(|&id| {
+        let area = images.get(id)?.geometry.rect();
+        (!viewport.intersect(area).is_empty()).then_some(area)
+    }) {
+        let outline = RectangleOutline {
+            size: area.size(),
+            thickness,
+        };
+        let transform = Transform::from_translation(area.center().extend(MEMBER_OUTLINE_DEPTH));
+        if let Some((_, mut current_outline, mut current_transform)) = outlines.next() {
+            current_outline.set_if_neq(outline);
+            current_transform.set_if_neq(transform);
+        } else {
+            RectangleOutline::spawn(&mut commands, assets.rectangle.clone(), assets.blue.clone())
+                .insert((
+                    SelectionMemberOutline,
+                    outline,
+                    transform,
+                    Visibility::Visible,
+                ));
+        }
+    }
+    for (entity, _, _) in outlines {
+        commands.entity(entity).despawn();
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -647,11 +633,14 @@ pub(super) mod tests {
         window::CursorMoved,
     };
 
-    use crate::canvas::rectangle_outline::RectangleOutlinePlugin;
+    use std::sync::Arc;
+
+    use crate::canvas::{board_images::ImageAsset, rectangle_outline::RectangleOutlinePlugin};
 
     fn test_app(scale: f32) -> (App, Entity) {
         let mut app = App::new();
-        app.init_resource::<Assets<Mesh>>()
+        app.init_resource::<BoardImages>()
+            .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<ColorMaterial>>()
             .add_message::<WindowEvent>()
             .add_plugins((RectangleOutlinePlugin, ImageEditingPlugin));
@@ -677,26 +666,34 @@ pub(super) mod tests {
         (app, window)
     }
 
-    fn spawn_image(app: &mut App, depth: f32) -> Entity {
-        app.world_mut()
-            .spawn((
-                BoardImage {
-                    id: uuid::Uuid::new_v4(),
-                    asset: "assets/test.png".into(),
-                    source: Image::default().into(),
+    fn spawn_image(app: &mut App, depth: f32) -> Uuid {
+        let id = Uuid::new_v4();
+        app.world_mut().resource_mut::<BoardImages>().insert(
+            crate::canvas::board_images::ImageSnapshot {
+                id,
+                asset: Arc::new(ImageAsset {
+                    path: "assets/img/test.png".into(),
+                    pending: None,
+                }),
+                geometry: ImageGeometry {
+                    translation: Vec3::new(0.0, 0.0, depth),
+                    size: Vec2::new(120.0, 80.0),
                 },
-                Sprite {
-                    custom_size: Some(Vec2::new(120.0, 80.0)),
-                    ..default()
-                },
-                Transform::from_xyz(0.0, 0.0, depth),
-            ))
-            .id()
+            },
+        );
+        id
     }
 
-    fn set_image_position(app: &mut App, image: Entity, position: Vec2) {
-        let mut transform = app.world_mut().get_mut::<Transform>(image).unwrap();
-        transform.translation = position.extend(transform.translation.z);
+    fn geometry(world: &World, id: Uuid) -> ImageGeometry {
+        world.resource::<BoardImages>().get(id).unwrap().geometry
+    }
+
+    fn set_image_position(app: &mut App, image: Uuid, position: Vec2) {
+        let mut geometry = geometry(app.world(), image);
+        geometry.translation = position.extend(geometry.translation.z);
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .set_geometry(image, geometry);
     }
 
     fn point_at(app: &mut App, window: Entity, x: f32, y: f32) {
@@ -802,6 +799,20 @@ pub(super) mod tests {
             .collect()
     }
 
+    fn member_outline_geometry(app: &mut App) -> Vec<(Vec2, Vec2, f32)> {
+        let world = app.world_mut();
+        let mut outlines: Vec<_> = world
+            .query_filtered::<(&RectangleOutline, &Transform, &Visibility), With<SelectionMemberOutline>>()
+            .iter(world)
+            .filter(|(_, _, visibility)| **visibility == Visibility::Visible)
+            .map(|(outline, transform, _)| {
+                (transform.translation.truncate(), outline.size, outline.thickness)
+            })
+            .collect();
+        outlines.sort_by(|left, right| left.0.x.total_cmp(&right.0.x));
+        outlines
+    }
+
     #[test]
     fn selects_and_moves_the_top_image_and_clicking_empty_space_clears_selection() {
         let (mut app, window) = test_app(1.0);
@@ -813,12 +824,13 @@ pub(super) mod tests {
         app.update();
 
         assert_eq!(app.world().resource::<ImageSelection>().images, [front]);
-        assert_eq!(cursor(&app, window), SystemCursorIcon::Grab);
+        assert_eq!(cursor(&app, window), SystemCursorIcon::Default);
         assert_eq!(shown_handles(&mut app).len(), 4);
 
         click(&mut app, window, ButtonState::Pressed);
+        point_at(&mut app, window, 435.0, 300.0);
         app.update();
-        assert_eq!(cursor(&app, window), SystemCursorIcon::Grabbing);
+        assert_eq!(cursor(&app, window), SystemCursorIcon::Default);
 
         point_at(&mut app, window, 460.0, 310.0);
         click(&mut app, window, ButtonState::Released);
@@ -826,14 +838,11 @@ pub(super) mod tests {
         app.update();
 
         assert_eq!(
-            app.world().get::<Transform>(front).unwrap().translation,
+            geometry(app.world(), front).translation,
             Vec3::new(50.0, -20.0, 1.0)
         );
-        assert_eq!(
-            app.world().get::<Transform>(back).unwrap().translation,
-            Vec3::ZERO
-        );
-        assert_eq!(cursor(&app, window), SystemCursorIcon::Grab);
+        assert_eq!(geometry(app.world(), back).translation, Vec3::ZERO);
+        assert_eq!(cursor(&app, window), SystemCursorIcon::Default);
 
         point_at(&mut app, window, 620.0, 420.0);
         click(&mut app, window, ButtonState::Pressed);
@@ -846,8 +855,13 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn marquee_selects_partial_intersections_and_shows_the_group_bounds() {
+    fn marquee_updates_partial_intersections_and_group_bounds_during_drag() {
         let (mut app, window) = test_app(1.0);
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .resolution =
+            bevy::window::WindowResolution::new(1600, 1200).with_scale_factor_override(2.0);
         let left = spawn_image(&mut app, 0.0);
         let right = spawn_image(&mut app, 1.0);
         let outside = spawn_image(&mut app, 2.0);
@@ -862,14 +876,32 @@ pub(super) mod tests {
         app.update();
         assert_eq!(cursor(&app, window), SystemCursorIcon::Crosshair);
         assert!(shown_handles(&mut app).is_empty());
+        let member_geometry = [
+            (Vec2::new(-80.0, 0.0), Vec2::new(120.0, 80.0), 0.5),
+            (Vec2::new(70.0, 40.0), Vec2::new(120.0, 80.0), 0.5),
+        ];
+        assert_eq!(member_outline_geometry(&mut app), member_geometry);
 
         let world = app.world_mut();
         let outline = world
             .query_filtered::<Entity, With<ImageSelectionOutline>>()
             .single(world)
             .unwrap();
+        let marquee = world
+            .query_filtered::<Entity, With<MarqueeOutline>>()
+            .single(world)
+            .unwrap();
+        let selection = &world.resource::<ImageSelection>().images;
+        assert_eq!(selection.len(), 2);
+        assert!(selection.contains(&left) && selection.contains(&right));
+        assert_eq!(world.get::<Visibility>(outline), Some(&Visibility::Visible));
         assert_eq!(
             world.get::<RectangleOutline>(outline).unwrap().size,
+            Vec2::new(270.0, 120.0)
+        );
+        assert_eq!(world.get::<Visibility>(marquee), Some(&Visibility::Visible));
+        assert_eq!(
+            world.get::<RectangleOutline>(marquee).unwrap().size,
             Vec2::new(50.0, 48.0)
         );
         let fill = world
@@ -891,9 +923,29 @@ pub(super) mod tests {
             SELECTION_BLUE.with_alpha(MARQUEE_FILL_OPACITY)
         );
 
-        click(&mut app, window, ButtonState::Released);
+        point_at(&mut app, window, 360.0, 310.0);
+        app.update();
+        assert!(member_outline_geometry(&mut app).is_empty());
+        let world = app.world();
+        assert_eq!(world.resource::<ImageSelection>().images, [left]);
+        assert_eq!(
+            world.get::<RectangleOutline>(outline).unwrap().size,
+            Vec2::new(120.0, 80.0)
+        );
+
+        point_at(&mut app, window, 410.0, 330.0);
         app.update();
         let world = app.world();
+        assert!(world.resource::<ImageSelection>().images.is_empty());
+        assert_eq!(world.get::<Visibility>(outline), Some(&Visibility::Hidden));
+        assert_eq!(world.get::<Visibility>(marquee), Some(&Visibility::Hidden));
+
+        point_at(&mut app, window, 360.0, 282.0);
+        click(&mut app, window, ButtonState::Released);
+        app.update();
+        assert_eq!(member_outline_geometry(&mut app), member_geometry);
+        let world = app.world();
+        assert_eq!(world.get::<Visibility>(marquee), Some(&Visibility::Hidden));
         assert_eq!(world.get::<Visibility>(fill), Some(&Visibility::Hidden));
         let selection = &world.resource::<ImageSelection>().images;
         assert_eq!(selection.len(), 2);
@@ -927,19 +979,12 @@ pub(super) mod tests {
         let right = spawn_image(&mut app, 1.0);
         set_image_position(&mut app, left, Vec2::new(-80.0, 0.0));
         set_image_position(&mut app, right, Vec2::new(70.0, 40.0));
+        let mut right_geometry = geometry(app.world(), right);
+        right_geometry.size = Vec2::new(60.0, 40.0);
         app.world_mut()
-            .get_mut::<Sprite>(right)
-            .unwrap()
-            .custom_size = Some(Vec2::new(60.0, 40.0));
-        let read_geometry = |app: &App| {
-            [left, right].map(|entity| {
-                let world = app.world();
-                ImageGeometry::read(
-                    world.get::<Transform>(entity).unwrap(),
-                    world.get::<Sprite>(entity).unwrap(),
-                )
-            })
-        };
+            .resource_mut::<BoardImages>()
+            .set_geometry(right, right_geometry);
+        let read_geometry = |app: &App| [left, right].map(|id| geometry(app.world(), id));
         let initial = read_geometry(&app);
 
         point_at(&mut app, window, 230.0, 360.0);
@@ -949,8 +994,14 @@ pub(super) mod tests {
         app.update();
 
         point_at(&mut app, window, 320.0, 300.0);
+        app.update();
+        assert_eq!(cursor(&app, window), SystemCursorIcon::Default);
+
         click(&mut app, window, ButtonState::Pressed);
         point_at(&mut app, window, 340.0, 310.0);
+        app.update();
+        assert_eq!(cursor(&app, window), SystemCursorIcon::Default);
+
         click(&mut app, window, ButtonState::Released);
         app.update();
         let moved = read_geometry(&app);
@@ -968,16 +1019,28 @@ pub(super) mod tests {
         click(&mut app, window, ButtonState::Pressed);
         point_at(&mut app, window, 580.0, 225.0);
         app.update();
-        assert_eq!(read_geometry(&app)[0].size, Some(Vec2::new(150.0, 100.0)));
+        assert_eq!(read_geometry(&app)[0].size, Vec2::new(150.0, 100.0));
         point_at(&mut app, window, 640.0, 200.0);
         click(&mut app, window, ButtonState::Released);
         app.update();
 
+        let world = app.world_mut();
+        let mut camera = world.query_filtered::<&mut Projection, With<CanvasCamera>>();
+        let Projection::Orthographic(projection) = &mut *camera.single_mut(world).unwrap() else {
+            panic!("expected an orthographic camera");
+        };
+        projection.scale = 2.0;
+        app.update();
+
         let resized = read_geometry(&app);
         assert_eq!(resized[0].translation, Vec3::new(-30.0, 10.0, 0.0));
-        assert_eq!(resized[0].size, Some(Vec2::new(180.0, 120.0)));
+        assert_eq!(resized[0].size, Vec2::new(180.0, 120.0));
         assert_eq!(resized[1].translation, Vec3::new(195.0, 70.0, 1.0));
-        assert_eq!(resized[1].size, Some(Vec2::new(90.0, 60.0)));
+        assert_eq!(resized[1].size, Vec2::new(90.0, 60.0));
+        assert_eq!(
+            member_outline_geometry(&mut app),
+            resized.map(|geometry| (geometry.translation.truncate(), geometry.size, 2.0))
+        );
 
         for (step, expected) in [
             (HistoryStep::Undo, moved),
@@ -998,18 +1061,12 @@ pub(super) mod tests {
             ButtonState::Pressed,
         );
         app.update();
-        assert!(app.world().get_entity(left).is_err());
-        assert!(app.world().get_entity(right).is_err());
+        assert!(app.world().resource::<BoardImages>().get(left).is_none());
+        assert!(app.world().resource::<BoardImages>().get(right).is_none());
+        assert!(member_outline_geometry(&mut app).is_empty());
         queue_history_key(&mut app, window, HistoryStep::Undo);
         app.update();
-        let world = app.world_mut();
-        let mut restored: Vec<_> = world
-            .query_filtered::<(&Transform, &Sprite), With<BoardImage>>()
-            .iter(world)
-            .map(|(transform, sprite)| ImageGeometry::read(transform, sprite))
-            .collect();
-        restored.sort_by(|left, right| left.translation.z.total_cmp(&right.translation.z));
-        assert_eq!(restored, resized);
+        assert_eq!(read_geometry(&app), resized);
     }
 
     #[test]
@@ -1035,7 +1092,7 @@ pub(super) mod tests {
         let world = app.world_mut();
         assert_eq!(world.get::<Visibility>(outline), Some(&Visibility::Visible));
         let translation = world.get::<Transform>(outline).unwrap().translation;
-        let image_transform = world.get::<Transform>(image).unwrap();
+        let image_transform = geometry(world, image);
         assert_eq!(
             translation.truncate(),
             image_transform.translation.truncate()
@@ -1049,7 +1106,6 @@ pub(super) mod tests {
             .unwrap()
             .into_iter()
             .copied()
-            .filter(|&entity| world.get::<MarqueeFill>(entity).is_none())
             .collect();
         assert_eq!(edges.len(), 4);
         for entity in edges {
@@ -1099,20 +1155,14 @@ pub(super) mod tests {
         app.update();
 
         assert_eq!(cursor(&app, window), SystemCursorIcon::NeswResize);
-        assert_eq!(
-            app.world().get::<Sprite>(image).unwrap().custom_size,
-            Some(Vec2::new(120.0, 80.0))
-        );
+        assert_eq!(geometry(app.world(), image).size, Vec2::new(120.0, 80.0));
 
         point_at(&mut app, window, 462.0, 258.0);
         app.update();
 
+        assert_eq!(geometry(app.world(), image).size, Vec2::new(180.0, 120.0));
         assert_eq!(
-            app.world().get::<Sprite>(image).unwrap().custom_size,
-            Some(Vec2::new(180.0, 120.0))
-        );
-        assert_eq!(
-            app.world().get::<Transform>(image).unwrap().translation,
+            geometry(app.world(), image).translation,
             Vec3::new(30.0, 20.0, 1.0)
         );
         let world = app.world_mut();
@@ -1126,18 +1176,9 @@ pub(super) mod tests {
         click(&mut app, window, ButtonState::Released);
         app.update();
 
-        let size = app
-            .world()
-            .get::<Sprite>(image)
-            .unwrap()
-            .custom_size
-            .unwrap();
-        let center = app
-            .world()
-            .get::<Transform>(image)
-            .unwrap()
-            .translation
-            .truncate();
+        let image = geometry(app.world(), image);
+        let size = image.size;
+        let center = image.translation.truncate();
         assert!(size.abs_diff_eq(Vec2::new(32.0, 64.0 / 3.0), 0.001));
         assert!((center - size * 0.5).abs_diff_eq(Vec2::new(-60.0, -40.0), 0.001));
     }
@@ -1146,14 +1187,11 @@ pub(super) mod tests {
     fn undoes_and_redoes_each_drag_and_the_deletion_in_order() {
         let (mut app, window) = test_app(1.0);
         let image = spawn_image(&mut app, 1.0);
-        let id = app.world().get::<BoardImage>(image).unwrap().id;
         let geometry = |app: &mut App| {
-            let world = app.world_mut();
-            world
-                .query::<(&BoardImage, &Transform, &Sprite)>()
-                .iter(world)
-                .find(|(image, _, _)| image.id == id)
-                .map(|(_, transform, sprite)| ImageGeometry::read(transform, sprite))
+            app.world()
+                .resource::<BoardImages>()
+                .get(image)
+                .map(|image| image.geometry)
         };
         let initial = geometry(&mut app);
 
@@ -1175,7 +1213,7 @@ pub(super) mod tests {
         click(&mut app, window, ButtonState::Released);
         app.update();
         let resized = geometry(&mut app);
-        assert_eq!(resized.unwrap().size, Some(Vec2::new(150.0, 100.0)));
+        assert_eq!(resized.unwrap().size, Vec2::new(150.0, 100.0));
         key(
             &mut app,
             window,
@@ -1201,7 +1239,7 @@ pub(super) mod tests {
     #[test]
     fn dragging_an_image_restored_in_the_same_frame_clears_redo() {
         let (mut app, window) = test_app(1.0);
-        spawn_image(&mut app, 1.0);
+        let image = spawn_image(&mut app, 1.0);
         point_at(&mut app, window, 400.0, 300.0);
         click(&mut app, window, ButtonState::Pressed);
         click(&mut app, window, ButtonState::Released);
@@ -1221,11 +1259,9 @@ pub(super) mod tests {
         queue_history_key(&mut app, window, HistoryStep::Redo);
         app.update();
 
-        let world = app.world_mut();
-        let transform = world
-            .query_filtered::<&Transform, With<BoardImage>>()
-            .single(world)
-            .unwrap();
-        assert_eq!(transform.translation, Vec3::new(40.0, 0.0, 1.0));
+        assert_eq!(
+            geometry(app.world(), image).translation,
+            Vec3::new(40.0, 0.0, 1.0)
+        );
     }
 }

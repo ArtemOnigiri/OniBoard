@@ -1,0 +1,512 @@
+mod preview;
+
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+    time::Instant,
+};
+
+use bevy::{asset::AssetTrackingSystems, prelude::*, window::PrimaryWindow};
+use uuid::Uuid;
+
+pub(super) use preview::PreviewLoader;
+
+use super::{
+    CanvasCamera,
+    image_editing::EditImages,
+    images::{BoardImage, IMAGE_CACHE_KEEP_ALIVE, ImageThumbnail, PendingImage, PlaceImages},
+    navigate_canvas,
+    quad_tree::{Bounds, QuadTree},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ImageGeometry {
+    pub translation: Vec3,
+    pub size: Vec2,
+}
+
+impl ImageGeometry {
+    pub(super) fn rect(self) -> Rect {
+        Rect::from_center_size(self.translation.truncate(), self.size)
+    }
+
+    fn bounds(self) -> Bounds {
+        Bounds::centered(self.translation.truncate(), self.size)
+    }
+
+    fn is_valid(self) -> bool {
+        self.translation.is_finite() && self.size.is_finite() && self.size.min_element() > 0.0
+    }
+}
+
+pub(super) struct ImageAsset {
+    pub path: String,
+    pub pending: Option<PendingImage>,
+}
+
+type PreviewPixels = (Image, bool);
+
+#[derive(Clone)]
+pub(super) struct ImageSnapshot {
+    pub id: Uuid,
+    pub asset: Arc<ImageAsset>,
+    pub geometry: ImageGeometry,
+}
+
+impl ImageSnapshot {
+    pub(super) fn compare_depth(&self, other: &Self) -> Ordering {
+        self.geometry
+            .translation
+            .z
+            .total_cmp(&other.geometry.translation.z)
+            .then(self.id.cmp(&other.id))
+    }
+}
+
+#[derive(Default, Resource)]
+pub(super) struct BoardImages {
+    images: HashMap<Uuid, ImageSnapshot>,
+    index: QuadTree,
+    revision: u64,
+}
+
+impl BoardImages {
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn get(&self, id: Uuid) -> Option<&ImageSnapshot> {
+        self.images.get(&id)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &ImageSnapshot> {
+        self.images.values()
+    }
+
+    pub(super) fn insert(&mut self, image: ImageSnapshot) {
+        if !image.geometry.is_valid() {
+            return;
+        }
+        let id = image.id;
+        let bounds = image.geometry.bounds();
+        if let Some(previous) = self.images.insert(id, image) {
+            self.index.remove(id, previous.geometry.bounds());
+        }
+        self.index.insert(id, bounds);
+        self.revision += 1;
+    }
+
+    pub(super) fn remove(&mut self, id: Uuid) -> Option<ImageSnapshot> {
+        let image = self.images.remove(&id)?;
+        self.index.remove(id, image.geometry.bounds());
+        self.revision += 1;
+        Some(image)
+    }
+
+    pub(super) fn set_geometry(&mut self, id: Uuid, geometry: ImageGeometry) {
+        let Some(image) = self.images.get_mut(&id) else {
+            return;
+        };
+        if geometry == image.geometry || !geometry.is_valid() {
+            return;
+        }
+        let old_bounds = image.geometry.bounds();
+        let new_bounds = geometry.bounds();
+        if old_bounds != new_bounds {
+            self.index.remove(id, old_bounds);
+            self.index.insert(id, new_bounds);
+        }
+        image.geometry = geometry;
+        self.revision += 1;
+    }
+
+    pub(super) fn query(&self, area: Bounds) -> Vec<&ImageSnapshot> {
+        let mut found = Vec::new();
+        self.index.query(area, |id| found.push(&self.images[&id]));
+        found
+    }
+}
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct SyncVisibleImages;
+
+pub(super) struct BoardImagesPlugin;
+
+impl Plugin for BoardImagesPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<BoardImages>()
+            .init_resource::<BoardView>()
+            .add_systems(
+                PreUpdate,
+                Instant::now
+                    .pipe(expire_previews)
+                    .before(AssetTrackingSystems),
+            )
+            .add_systems(
+                Update,
+                (sync_visible_images, apply_previews)
+                    .chain()
+                    .in_set(SyncVisibleImages)
+                    .after(navigate_canvas)
+                    .after(EditImages)
+                    .after(PlaceImages),
+            );
+    }
+}
+
+#[derive(Default, Resource)]
+struct BoardView {
+    viewport: Option<Bounds>,
+    revision: u64,
+    previews: HashMap<String, CachedPreview>,
+    next_expiry: Option<Instant>,
+}
+
+struct CachedPreview {
+    state: PreviewState,
+    expires_at: Option<Instant>,
+}
+
+enum PreviewState {
+    Waiting,
+    Ready(PreviewTexture),
+    Failed,
+}
+
+struct PreviewTexture {
+    handle: Handle<Image>,
+    thumbnail_size: Option<UVec2>,
+}
+
+impl PreviewTexture {
+    fn new((image, is_thumbnail): PreviewPixels, textures: &mut Assets<Image>) -> Self {
+        Self {
+            thumbnail_size: is_thumbnail.then(|| image.size()),
+            handle: textures.add(image),
+        }
+    }
+
+    fn show(&self, image: &mut BoardImage, sprite: &mut Sprite, visibility: &mut Visibility) {
+        image.thumbnail = self.thumbnail_size.map(|size| ImageThumbnail {
+            handle: self.handle.clone(),
+            size,
+        });
+        sprite.image = self.handle.clone();
+        *visibility = Visibility::Inherited;
+    }
+}
+
+impl BoardView {
+    fn update_expiry(&mut self, loader: Option<&PreviewLoader>) {
+        let next_expiry = self
+            .previews
+            .values()
+            .filter_map(|entry| entry.expires_at)
+            .min();
+        if self.next_expiry != next_expiry {
+            self.next_expiry = next_expiry;
+            if let Some(loader) = loader {
+                loader.wake_at(next_expiry);
+            }
+        }
+    }
+}
+
+fn expire_previews(
+    In(now): In<Instant>,
+    mut view: ResMut<BoardView>,
+    loader: Option<Res<PreviewLoader>>,
+) {
+    if view.next_expiry.is_some_and(|deadline| deadline <= now) {
+        // Drop the last handles before Bevy tracks unused assets and frees GPU textures.
+        view.previews
+            .retain(|_, entry| entry.expires_at.is_none_or(|deadline| deadline > now));
+        view.update_expiry(loader.as_deref());
+    }
+}
+
+fn sync_visible_images(
+    mut commands: Commands,
+    board: Res<BoardImages>,
+    camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    (mut view, mut textures): (ResMut<BoardView>, ResMut<Assets<Image>>),
+    mut sprites: Query<(Entity, &BoardImage, &mut Transform, &mut Sprite), Without<CanvasCamera>>,
+    loader: Option<Res<PreviewLoader>>,
+) {
+    let (camera, Projection::Orthographic(projection)) = *camera else {
+        return;
+    };
+    let size = window.size() * projection.scale;
+    let viewport = (window.visible && size.min_element() > 0.0 && size.is_finite())
+        .then(|| Bounds::centered(camera.translation.truncate(), size));
+    let board_changed = view.revision != board.revision();
+    if !board_changed && view.viewport == viewport {
+        return;
+    }
+
+    let visible = viewport.map_or_else(Vec::new, |area| {
+        let mut visible = board.query(area);
+        visible.retain(|image| area.overlaps(image.geometry.bounds()));
+        visible
+    });
+    let mut entering: HashSet<_> = visible.iter().map(|image| image.id).collect();
+    for (entity, image, transform, sprite) in &mut sprites {
+        if !entering.remove(&image.id) {
+            commands.entity(entity).despawn();
+        } else if board_changed {
+            let ImageGeometry { translation, size } = board.images[&image.id].geometry;
+            transform
+                .map_unchanged(|transform| &mut transform.translation)
+                .set_if_neq(translation);
+            sprite
+                .map_unchanged(|sprite| &mut sprite.custom_size)
+                .set_if_neq(Some(size));
+        }
+    }
+    let now = Instant::now();
+    let mut visible_assets = HashSet::new();
+    let mut queued = VecDeque::new();
+    for image in &visible {
+        let asset = &image.asset;
+        if !visible_assets.insert(asset.path.as_str()) {
+            continue;
+        }
+        let entry = view.previews.entry(asset.path.clone()).or_insert_with(|| {
+            let prepared = asset
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.try_lock().ok()?.as_mut()?.take_prepared_preview());
+            CachedPreview {
+                state: prepared.map_or(PreviewState::Waiting, |prepared| {
+                    PreviewState::Ready(PreviewTexture::new(prepared, &mut textures))
+                }),
+                expires_at: None,
+            }
+        });
+        entry.expires_at = None;
+        if matches!(entry.state, PreviewState::Waiting) {
+            queued.push_back(Arc::clone(asset));
+        }
+    }
+    view.previews.retain(|path, entry| {
+        if visible_assets.contains(path.as_str()) {
+            true
+        } else if matches!(entry.state, PreviewState::Ready(_)) {
+            entry.expires_at.get_or_insert(now + IMAGE_CACHE_KEEP_ALIVE);
+            true
+        } else {
+            false
+        }
+    });
+    if let Some(loader) = loader.as_deref() {
+        loader.set_visible(queued);
+    }
+    view.update_expiry(loader.as_deref());
+
+    let mut entering: Vec<_> = visible
+        .into_iter()
+        .filter(|image| entering.contains(&image.id))
+        .collect();
+    entering.sort_unstable_by(|left, right| left.compare_depth(right));
+    for image in entering {
+        let ImageGeometry { translation, size } = image.geometry;
+        let mut object = BoardImage {
+            id: image.id,
+            asset: image.asset.path.clone(),
+            pending: image.asset.pending.clone(),
+            thumbnail: None,
+        };
+        let mut sprite = Sprite {
+            custom_size: Some(size),
+            ..default()
+        };
+        let mut visibility = Visibility::Hidden;
+        if let PreviewState::Ready(preview) = &view.previews[&image.asset.path].state {
+            preview.show(&mut object, &mut sprite, &mut visibility);
+        }
+        commands.spawn((
+            object,
+            Transform::from_translation(translation),
+            sprite,
+            visibility,
+        ));
+    }
+    view.viewport = viewport;
+    view.revision = board.revision();
+}
+
+fn apply_previews(
+    loader: Option<Res<PreviewLoader>>,
+    mut view: ResMut<BoardView>,
+    mut textures: ResMut<Assets<Image>>,
+    mut sprites: Query<(&mut BoardImage, &mut Sprite, &mut Visibility)>,
+) {
+    let Some(loader) = loader else { return };
+    let mut loaded = HashSet::new();
+    for (path, result) in loader.take_completed() {
+        let Some(entry) = view.previews.get_mut(&path) else {
+            continue;
+        };
+        if !matches!(entry.state, PreviewState::Waiting) {
+            continue;
+        }
+        entry.state = match result {
+            Ok(pixels) => {
+                loaded.insert(path);
+                PreviewState::Ready(PreviewTexture::new(pixels, &mut textures))
+            }
+            Err(error) => {
+                warn!("Could not load image preview {path}: {error}");
+                PreviewState::Failed
+            }
+        };
+    }
+    if !loaded.is_empty() {
+        for (mut image, mut sprite, mut visibility) in &mut sprites {
+            if loaded.contains(&image.asset)
+                && let PreviewState::Ready(preview) = &view.previews[&image.asset].state
+            {
+                preview.show(&mut image, &mut sprite, &mut visibility);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bevy::asset::AssetPlugin;
+
+    use super::*;
+    use crate::canvas::images::ImagePixels;
+    use std::sync::Mutex;
+
+    #[test]
+    fn only_intersecting_images_have_sprites_and_entering_respects_current_geometry() {
+        let mut app = App::new();
+        app.add_plugins(AssetPlugin::default())
+            .init_asset::<Image>()
+            .add_plugins(BoardImagesPlugin);
+        app.world_mut().spawn((
+            PrimaryWindow,
+            Window {
+                resolution: (800, 600).into(),
+                ..default()
+            },
+        ));
+        let camera = app
+            .world_mut()
+            .spawn((
+                CanvasCamera,
+                Transform::default(),
+                Projection::Orthographic(OrthographicProjection::default_2d()),
+            ))
+            .id();
+        let mut make_image = |x, size| {
+            let id = Uuid::new_v4();
+            let geometry = ImageGeometry {
+                translation: Vec3::new(x, 0.0, 0.0),
+                size,
+            };
+            app.world_mut()
+                .resource_mut::<BoardImages>()
+                .insert(ImageSnapshot {
+                    id,
+                    geometry,
+                    asset: Arc::new(ImageAsset {
+                        path: id.to_string(),
+                        pending: Some(Arc::new(Mutex::new(Some(ImagePixels {
+                            original: Image::default(),
+                            thumbnail: None,
+                            prepared_preview: Some(Image::default()),
+                        })))),
+                    }),
+                });
+            id
+        };
+        let tiny = make_image(0.0, Vec2::splat(0.0001));
+        let spanning = make_image(2_500.0, Vec2::new(4_500.0, 2.0));
+        let edge = make_image(450.0, Vec2::splat(100.0));
+        let distant = make_image(-10_000.0, Vec2::splat(10.0));
+        app.update();
+        let world = app.world_mut();
+        let mut sprites = world.query::<(Entity, &BoardImage, &Transform, &Sprite)>();
+        let original = sprites
+            .iter(world)
+            .find(|(_, image, ..)| image.id == tiny)
+            .unwrap()
+            .0;
+        let ids = |query: &mut QueryState<(Entity, &BoardImage, &Transform, &Sprite)>,
+                   world: &World| {
+            query
+                .iter(world)
+                .map(|(_, image, ..)| image.id)
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(ids(&mut sprites, world), HashSet::from([tiny, spanning]));
+        assert_eq!(world.resource::<Assets<Image>>().len(), 2);
+        let revision = world.resource::<BoardImages>().revision();
+
+        world.get_mut::<Transform>(camera).unwrap().translation.x = -10_000.0;
+        app.update();
+        assert_eq!(ids(&mut sprites, app.world()), HashSet::from([distant]));
+        assert!(app.world().get_entity(original).is_err());
+        assert_eq!(app.world().resource::<BoardImages>().revision(), revision);
+
+        let mut board = app.world_mut().resource_mut::<BoardImages>();
+        board.set_geometry(
+            tiny,
+            ImageGeometry {
+                translation: Vec3::new(25.0, 20.0, 0.5),
+                size: Vec2::new(2.0, 4.0),
+            },
+        );
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .unwrap()
+            .translation
+            .x = 25.0;
+        app.update();
+        assert_eq!(
+            ids(&mut sprites, app.world()),
+            HashSet::from([tiny, spanning, edge])
+        );
+        let (entity, _, transform, sprite) = sprites
+            .iter(app.world())
+            .find(|(_, image, ..)| image.id == tiny)
+            .unwrap();
+        assert_ne!(entity, original);
+        assert_eq!(transform.translation, Vec3::new(25.0, 20.0, 0.5));
+        assert_eq!(sprite.custom_size, Some(Vec2::new(2.0, 4.0)));
+        assert_eq!(app.world().resource::<BoardImages>().iter().count(), 4);
+
+        let world = app.world_mut();
+        let distant_path = &world
+            .resource::<BoardImages>()
+            .get(distant)
+            .unwrap()
+            .asset
+            .path;
+        let entry = &world.resource::<BoardView>().previews[distant_path];
+        let deadline = entry.expires_at.unwrap();
+        let PreviewState::Ready(texture) = &entry.state else {
+            panic!("the preview should be cached")
+        };
+        let texture = texture.handle.id();
+        let check_time = |app: &mut App, now| {
+            app.world_mut()
+                .run_system_cached_with(expire_previews, now)
+                .unwrap();
+            app.update();
+            app.world()
+                .resource::<Assets<Image>>()
+                .get(texture)
+                .is_some()
+        };
+        assert!(check_time(&mut app, deadline - Duration::from_millis(1)));
+        assert!(!check_time(&mut app, deadline));
+    }
+}

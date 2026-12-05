@@ -1,3 +1,4 @@
+mod detail;
 mod store;
 
 use std::{
@@ -6,25 +7,25 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
-use bevy::{
-    asset::RenderAssetUsages,
-    prelude::*,
-    render::{
-        render_resource::{Extent3d, TextureDimension, TextureFormat},
-        renderer::RenderDevice,
+use super::{
+    board_images::{
+        BoardImages, ImageAsset, ImageGeometry, ImageSnapshot, PreviewLoader, SyncVisibleImages,
     },
+    image_editing::ImageSelection,
+    images::{ImageLayers, PendingImage},
+    window_waker,
+};
+use bevy::{
+    asset::AssetTrackingSystems,
+    prelude::*,
+    render::renderer::RenderDevice,
     window::{PrimaryWindow, WindowCloseRequested},
     winit::EventLoopProxyWrapper,
 };
 use directories::BaseDirs;
-
-use super::{
-    image_editing::ImageSelection,
-    images::{BoardImage, ImageLayers, split_image},
-    window_waker,
-};
 use store::{BoardDirectory, BoardDocument, BoardItem, ItemContent, Result};
 
 pub(super) struct BoardPersistencePlugin;
@@ -33,21 +34,44 @@ impl Plugin for BoardPersistencePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BoardPath>()
             .add_systems(Startup, load_board)
+            .add_systems(
+                PreUpdate,
+                Instant::now
+                    .pipe(detail::expire_image_detail)
+                    .before(AssetTrackingSystems),
+            )
+            .add_systems(Update, detail::update_image_detail.after(SyncVisibleImages))
             .add_systems(PostUpdate, autosave_board);
     }
 }
 
 #[derive(Resource)]
-struct BoardPath(Option<PathBuf>);
+pub(super) struct BoardPath {
+    root: Option<PathBuf>,
+    read_only: bool,
+}
+
+impl BoardPath {
+    #[cfg(feature = "benchmark")]
+    pub(super) fn read_only(root: PathBuf) -> Self {
+        Self {
+            root: Some(root),
+            read_only: true,
+        }
+    }
+}
 
 impl Default for BoardPath {
     fn default() -> Self {
-        Self(BaseDirs::new().map(|dirs| {
-            dirs.config_dir()
-                .join("board")
-                .join("save")
-                .join("default.board")
-        }))
+        Self {
+            root: BaseDirs::new().map(|dirs| {
+                dirs.config_dir()
+                    .join("board")
+                    .join("save")
+                    .join("default.board")
+            }),
+            read_only: false,
+        }
     }
 }
 
@@ -57,6 +81,7 @@ struct BoardStorage {
     jobs: Option<mpsc::Sender<BoardSnapshot>>,
     results: Mutex<mpsc::Receiver<Result<()>>>,
     thread: Option<JoinHandle<()>>,
+    observed_revision: u64,
     saving: bool,
     dirty: bool,
     was_dragging: bool,
@@ -64,13 +89,14 @@ struct BoardStorage {
 
 struct BoardSnapshot {
     document: BoardDocument,
-    images: HashMap<String, Arc<Image>>,
+    images: Vec<(String, PendingImage)>,
 }
 
 impl BoardStorage {
     fn start(
-        directory: BoardDirectory,
+        directory: Arc<BoardDirectory>,
         mut saved: BoardDocument,
+        observed_revision: u64,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let root = directory.root.clone();
@@ -92,6 +118,7 @@ impl BoardStorage {
             jobs: Some(jobs),
             results: Mutex::new(responses),
             thread: Some(thread),
+            observed_revision,
             saving: false,
             dirty: false,
             was_dragging: false,
@@ -143,61 +170,82 @@ impl Drop for BoardStorage {
 
 fn load_board(
     mut commands: Commands,
-    path: Res<BoardPath>,
+    path_options: Res<BoardPath>,
     device: Option<Res<RenderDevice>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
-    mut images: ResMut<Assets<Image>>,
+    mut board: ResMut<BoardImages>,
     mut layers: ResMut<ImageLayers>,
     mut window: Query<&mut Window, With<PrimaryWindow>>,
 ) {
+    let max_size = device
+        .as_ref()
+        .map_or(8192, |device| device.limits().max_texture_dimension_2d);
     let open = || -> Result<_> {
-        let path = path
-            .0
+        let path = path_options
+            .root
             .clone()
             .ok_or_else(|| io::Error::other("user configuration directory unavailable"))?;
-        let directory = BoardDirectory::open(path)?;
-        let max_size = device
-            .as_ref()
-            .map_or(8192, |device| device.limits().max_texture_dimension_2d);
-        let (document, textures) = read_board(&directory, max_size)?;
-        Ok((directory, document, textures))
+        let directory = if path_options.read_only {
+            BoardDirectory::read_only(path)
+        } else {
+            BoardDirectory::open(path)?
+        };
+        let document = read_board(&directory)?;
+        Ok((Arc::new(directory), document))
     };
-    let (directory, document, textures) = match open() {
+    let (directory, document) = match open() {
         Ok(board) => board,
         Err(error) => {
-            error!("Could not open board at {:?}: {error}", path.0);
+            error!("Could not open board at {:?}: {error}", path_options.root);
             set_title(&mut window, "Board — autosave unavailable");
+            start_preview_loader(&mut commands, None, max_size, proxy.as_deref());
             return;
         }
     };
 
-    let textures: HashMap<_, _> = textures
-        .into_iter()
-        .map(|(path, image)| {
-            let (source, texture) = split_image(image);
-            (path, (source, images.add(texture)))
-        })
-        .collect();
+    let mut assets = HashMap::new();
     for item in &document.items {
         let ItemContent::Image { asset } = &item.content;
-        let (source, texture) = &textures[asset];
-        let sprite = Sprite {
-            custom_size: Some(Vec2::new(item.width, item.height)),
-            ..Sprite::from_image(texture.clone())
-        };
-        commands.spawn((
-            BoardImage {
-                id: item.id,
-                asset: asset.clone(),
-                source: Arc::clone(source),
+        let asset = assets.entry(asset).or_insert_with(|| {
+            Arc::new(ImageAsset {
+                path: asset.clone(),
+                pending: None,
+            })
+        });
+        board.insert(ImageSnapshot {
+            id: item.id,
+            asset: Arc::clone(asset),
+            geometry: ImageGeometry {
+                translation: Vec3::new(item.x, item.y, layers.next()),
+                size: Vec2::new(item.width, item.height),
             },
-            sprite,
-            Transform::from_xyz(item.x, item.y, layers.next()),
-        ));
+        });
     }
 
+    start_preview_loader(
+        &mut commands,
+        Some(Arc::clone(&directory)),
+        max_size,
+        proxy.as_deref(),
+    );
+    match detail::DetailLoader::start(
+        directory.root.clone(),
+        max_size,
+        window_waker(proxy.as_deref()),
+    ) {
+        Ok(loader) => commands.insert_resource(loader),
+        Err(error) => error!("Could not start the full-size image loader: {error}"),
+    }
+    if path_options.read_only {
+        return;
+    }
     info!("Board saves to {}", directory.root.display());
-    match BoardStorage::start(directory, document, window_waker(proxy.as_deref())) {
+    match BoardStorage::start(
+        directory,
+        document,
+        board.revision(),
+        window_waker(proxy.as_deref()),
+    ) {
         Ok(storage) => commands.insert_resource(storage),
         Err(error) => {
             error!("Could not start save worker: {error}");
@@ -206,63 +254,47 @@ fn load_board(
     }
 }
 
-fn read_board(
-    directory: &BoardDirectory,
+fn start_preview_loader(
+    commands: &mut Commands,
+    directory: Option<Arc<BoardDirectory>>,
     max_size: u32,
-) -> Result<(BoardDocument, HashMap<String, Image>)> {
-    let Some(document) = directory.read_document()? else {
-        let document = BoardDocument::new(Vec::new());
-        directory.write_document(&document)?;
-        return Ok((document, HashMap::new()));
+    proxy: Option<&EventLoopProxyWrapper>,
+) {
+    let read = move |asset: &str| {
+        let directory = directory
+            .as_ref()
+            .ok_or_else(|| io::Error::other("board directory unavailable"))?;
+        directory.read_display_image(asset, max_size)
     };
-
-    // Decode every referenced asset before publishing any part of the restored board.
-    let mut textures = HashMap::new();
-    for item in &document.items {
-        let ItemContent::Image { asset } = &item.content;
-        if !textures.contains_key(asset) {
-            let pixels = directory.read_image(asset, max_size)?;
-            let size = Extent3d {
-                width: pixels.width(),
-                height: pixels.height(),
-                depth_or_array_layers: 1,
-            };
-            let image = Image::new(
-                size,
-                TextureDimension::D2,
-                pixels.into_raw(),
-                TextureFormat::Rgba8UnormSrgb,
-                RenderAssetUsages::default(),
-            );
-            textures.insert(asset.clone(), image);
-        }
+    match PreviewLoader::start(read, window_waker(proxy)) {
+        Ok(loader) => commands.insert_resource(loader),
+        Err(error) => error!("Could not start the image preview loader: {error}"),
     }
-    Ok((document, textures))
 }
 
-type ChangedImages<'w, 's> = Query<
-    'w,
-    's,
-    (),
-    (
-        With<BoardImage>,
-        Or<(Changed<BoardImage>, Changed<Transform>, Changed<Sprite>)>,
-    ),
->;
+fn read_board(directory: &BoardDirectory) -> Result<BoardDocument> {
+    if let Some(document) = directory.read_document()? {
+        return Ok(document);
+    }
+    if directory.is_read_only() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "board.json is missing").into());
+    }
+    let document = BoardDocument::new(Vec::new());
+    directory.write_document(&document)?;
+    Ok(document)
+}
 
 fn autosave_board(
     storage: Option<ResMut<BoardStorage>>,
     selection: Res<ImageSelection>,
-    objects: Query<(&BoardImage, &Transform, &Sprite)>,
-    changed: ChangedImages,
-    mut removed: RemovedComponents<BoardImage>,
+    board: Res<BoardImages>,
     mut closing: MessageReader<WindowCloseRequested>,
     mut exiting: MessageReader<AppExit>,
     mut window: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let Some(mut storage) = storage else { return };
-    let removed = removed.read().count() > 0;
-    let edited = !changed.is_empty() || removed;
+    let edited =
+        std::mem::replace(&mut storage.observed_revision, board.revision()) != board.revision();
     let closing = closing.read().count() > 0;
     let exiting = exiting.read().count() > 0;
     let flush = closing || exiting;
@@ -286,8 +318,7 @@ fn autosave_board(
         return;
     }
 
-    let submitted =
-        board_snapshot(objects.iter().collect()).and_then(|snapshot| storage.submit(snapshot));
+    let submitted = storage.submit(board_snapshot(&board));
     if let Err(error) = submitted {
         report_save(Err(error), &storage.root, &mut window);
     } else if flush && let Some(result) = storage.completed_save(true) {
@@ -295,38 +326,33 @@ fn autosave_board(
     }
 }
 
-fn board_snapshot(mut objects: Vec<(&BoardImage, &Transform, &Sprite)>) -> Result<BoardSnapshot> {
-    objects.sort_by(|left, right| {
-        left.1
-            .translation
-            .z
-            .total_cmp(&right.1.translation.z)
-            .then(left.0.id.cmp(&right.0.id))
-    });
+fn board_snapshot(board: &BoardImages) -> BoardSnapshot {
+    let mut objects: Vec<_> = board.iter().collect();
+    objects.sort_by(|left, right| left.compare_depth(right));
     let mut items = Vec::with_capacity(objects.len());
-    let mut images = HashMap::new();
-    for (object, transform, sprite) in objects {
-        let size = sprite
-            .custom_size
-            .ok_or_else(|| io::Error::other("board image size unavailable"))?;
+    let mut images = Vec::new();
+    for object in objects {
+        let ImageGeometry { translation, size } = object.geometry;
         items.push(BoardItem {
             id: object.id,
-            x: transform.translation.x,
-            y: transform.translation.y,
+            x: translation.x,
+            y: translation.y,
             width: size.x,
             height: size.y,
             content: ItemContent::Image {
-                asset: object.asset.clone(),
+                asset: object.asset.path.clone(),
             },
         });
-        images
-            .entry(object.asset.clone())
-            .or_insert_with(|| Arc::clone(&object.source));
+        if let Some(pending) = &object.asset.pending
+            && pending.lock().unwrap().is_some()
+        {
+            images.push((object.asset.path.clone(), Arc::clone(pending)));
+        }
     }
-    Ok(BoardSnapshot {
+    BoardSnapshot {
         document: BoardDocument::new(items),
         images,
-    })
+    }
 }
 
 fn write_board(
@@ -338,8 +364,12 @@ fn write_board(
     if document == *saved {
         return Ok(());
     }
-    for (path, image) in images {
-        directory.write_image(&path, &image)?;
+    for (path, pending) in images {
+        let mut pending = pending.lock().unwrap();
+        if let Some(pixels) = pending.as_ref() {
+            directory.write_images(&path, &pixels.original, pixels.thumbnail.as_ref())?;
+            *pending = None;
+        }
     }
     directory.write_document(&document)?;
     *saved = document;
@@ -370,14 +400,20 @@ fn set_title(window: &mut Query<&mut Window, With<PrimaryWindow>>, title: &str) 
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs, path::Path};
+    use std::{
+        env, fs,
+        path::Path,
+        time::{Duration, Instant},
+    };
 
     use bevy::{
+        asset::{AssetPlugin, RenderAssetUsages},
         input::{
             ButtonState,
             keyboard::{Key, KeyboardInput},
             mouse::MouseButtonInput,
         },
+        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
         window::{CursorMoved, WindowEvent},
     };
     use uuid::Uuid;
@@ -385,8 +421,10 @@ mod tests {
     use super::*;
     use crate::canvas::{
         CanvasCamera,
+        board_images::BoardImagesPlugin,
         history::HistoryStep,
         image_editing::{ImageEditingPlugin, tests::queue_history_key},
+        images::{BoardImage, ORIGINALS, PreparedImage, THUMBNAILS},
     };
 
     struct TestDirectory(PathBuf);
@@ -406,15 +444,27 @@ mod tests {
     }
 
     fn test_app(root: &Path) -> (App, Entity) {
+        test_app_at_scale(root, 1.0)
+    }
+
+    fn test_app_at_scale(root: &Path, scale: f32) -> (App, Entity) {
         let mut app = App::new();
-        app.init_resource::<Assets<Image>>()
+        app.add_plugins(AssetPlugin::default())
+            .init_asset::<Image>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<ColorMaterial>>()
             .init_resource::<ImageLayers>()
-            .insert_resource(BoardPath(Some(root.to_owned())))
+            .insert_resource(BoardPath {
+                root: Some(root.to_owned()),
+                read_only: false,
+            })
             .add_message::<WindowEvent>()
             .add_message::<WindowCloseRequested>()
-            .add_plugins((ImageEditingPlugin, BoardPersistencePlugin));
+            .add_plugins((
+                BoardImagesPlugin,
+                ImageEditingPlugin,
+                BoardPersistencePlugin,
+            ));
         let window = app
             .world_mut()
             .spawn((
@@ -426,38 +476,58 @@ mod tests {
                 },
             ))
             .id();
-        app.world_mut().spawn((Camera2d, CanvasCamera));
+        app.world_mut().spawn((
+            Camera2d,
+            CanvasCamera,
+            Projection::Orthographic(OrthographicProjection {
+                scale,
+                ..OrthographicProjection::default_2d()
+            }),
+        ));
         app.update();
         (app, window)
     }
 
-    fn add_image(app: &mut App, depth: f32, pixel: [u8; 4]) -> (Entity, Uuid) {
-        let image = Image::new(
+    fn add_image(app: &mut App, depth: f32, pixel: [u8; 4]) -> Uuid {
+        add_sized_image(app, depth, UVec2::ONE, pixel)
+    }
+
+    fn add_sized_image(app: &mut App, depth: f32, size: UVec2, pixel: [u8; 4]) -> Uuid {
+        let image = Image::new_fill(
             Extent3d {
-                width: 1,
-                height: 1,
+                width: size.x,
+                height: size.y,
                 depth_or_array_layers: 1,
             },
             TextureDimension::D2,
-            pixel.to_vec(),
+            &pixel,
             TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::default(),
         );
-        let (object, image) = BoardImage::prepare(image).unwrap();
-        let id = object.id;
-        let image = app.world_mut().resource_mut::<Assets<Image>>().add(image);
-        let entity = app
-            .world_mut()
-            .spawn((
-                object,
-                Sprite {
-                    custom_size: Some(Vec2::new(120.0, 80.0)),
-                    ..Sprite::from_image(image)
+        let id = Uuid::new_v4();
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .insert(ImageSnapshot {
+                id,
+                asset: PreparedImage::new(image).unwrap().into_asset(),
+                geometry: ImageGeometry {
+                    translation: Vec3::new(0.0, 0.0, depth),
+                    size: Vec2::new(120.0, 80.0),
                 },
-                Transform::from_xyz(0.0, 0.0, depth),
-            ))
-            .id();
-        (entity, id)
+            });
+        id
+    }
+
+    fn board_image(app: &App, id: Uuid) -> &ImageSnapshot {
+        app.world().resource::<BoardImages>().get(id).unwrap()
+    }
+
+    fn set_image_x(app: &mut App, id: Uuid, x: f32) {
+        let mut geometry = board_image(app, id).geometry;
+        geometry.translation.x = x;
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .set_geometry(id, geometry);
     }
 
     fn point_at(app: &mut App, window: Entity, x: f32, y: f32) {
@@ -504,15 +574,243 @@ mod tests {
         serde_json::from_slice(&fs::read(root.join("board.json")).unwrap()).unwrap()
     }
 
+    fn wait_for_previews(app: &mut App) {
+        let mut visibility = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<BoardImage>>();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while visibility
+            .iter(app.world())
+            .any(|visibility| *visibility == Visibility::Hidden)
+        {
+            assert!(Instant::now() < deadline, "the previews did not load");
+            thread::sleep(Duration::from_millis(1));
+            app.update();
+        }
+    }
+
+    #[test]
+    fn autosaves_offscreen_images_and_camera_changes_leave_the_document_clean() {
+        let directory = TestDirectory::new();
+        let (mut app, window) = test_app(&directory.0);
+        let id = add_image(&mut app, 0.0, [20, 40, 80, 255]);
+        set_image_x(&mut app, id, 20_000.0);
+        flush(&mut app, window);
+        assert_eq!(read_manifest(&directory.0).items[0].id, id);
+        let world = app.world_mut();
+        let mut sprites = world.query::<&BoardImage>();
+        assert_eq!(sprites.iter(world).count(), 0);
+        assert!(world.resource::<Assets<Image>>().is_empty());
+        let mut camera = world.query_filtered::<&mut Transform, With<CanvasCamera>>();
+        camera.single_mut(world).unwrap().translation.x = 20_000.0;
+        app.update();
+        assert_eq!(sprites.single(app.world()).unwrap().id, id);
+        let storage = app.world().resource::<BoardStorage>();
+        assert!(!storage.dirty && !storage.saving);
+    }
+
+    #[test]
+    fn loads_previews_on_entry_and_reuses_them_for_copies_and_quick_returns() {
+        let directory = TestDirectory::new();
+        let root = &directory.0;
+        let storage = BoardDirectory::open(root.clone()).unwrap();
+        let asset = format!("{ORIGINALS}/image.png");
+        let thumbnail = root.join(THUMBNAILS).join("image.png");
+        image::RgbaImage::new(512, 64)
+            .save(root.join(&asset))
+            .unwrap();
+        storage
+            .write_document(&BoardDocument::new(
+                [10_000.0, 10_500.0]
+                    .into_iter()
+                    .map(|x| BoardItem {
+                        id: Uuid::new_v4(),
+                        x,
+                        y: 0.0,
+                        width: 64.0,
+                        height: 8.0,
+                        content: ItemContent::Image {
+                            asset: asset.clone(),
+                        },
+                    })
+                    .collect(),
+            ))
+            .unwrap();
+        drop(storage);
+
+        let (mut app, _) = test_app(root);
+        let world = app.world_mut();
+        let camera = world
+            .query_filtered::<Entity, With<CanvasCamera>>()
+            .single(world)
+            .unwrap();
+        let mut sprites = world.query_filtered::<&Sprite, With<BoardImage>>();
+        assert_eq!(world.resource::<BoardImages>().iter().count(), 2);
+        assert_eq!(sprites.iter(world).count(), 0);
+        assert!(!thumbnail.exists());
+
+        let pan = |app: &mut App, x| {
+            app.world_mut()
+                .get_mut::<Transform>(camera)
+                .unwrap()
+                .translation
+                .x = x;
+            app.update();
+        };
+        pan(&mut app, 10_250.0);
+        wait_for_previews(&mut app);
+        assert!(thumbnail.is_file());
+        let handles: Vec<_> = sprites
+            .iter(app.world())
+            .map(|sprite| sprite.image.id())
+            .collect();
+        assert_eq!(handles.len(), 2);
+        let preview = handles[0];
+        assert_eq!(handles[1], preview);
+
+        pan(&mut app, 10_500.0);
+        assert_eq!(sprites.single(app.world()).unwrap().image.id(), preview);
+
+        pan(&mut app, 0.0);
+        assert_eq!(sprites.iter(app.world()).count(), 0);
+        pan(&mut app, 10_000.0);
+        assert_eq!(sprites.single(app.world()).unwrap().image.id(), preview);
+    }
+
+    #[test]
+    fn opens_with_cached_thumbnails_without_decoding_originals() {
+        let directory = TestDirectory::new();
+        let root = &directory.0;
+        let storage = BoardDirectory::open(root.clone()).unwrap();
+        let asset = format!("{ORIGINALS}/image.png");
+        let original = root.join(&asset);
+        let thumbnail = root.join(THUMBNAILS).join("image.png");
+        let pixel = image::Rgba([20, 40, 80, 255]);
+        image::RgbaImage::from_pixel(800, 160, pixel)
+            .save(&original)
+            .unwrap();
+        storage
+            .write_document(&BoardDocument::new(vec![BoardItem {
+                id: Uuid::new_v4(),
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 20.0,
+                content: ItemContent::Image {
+                    asset: asset.clone(),
+                },
+            }]))
+            .unwrap();
+
+        let (image, is_thumbnail) = storage.read_display_image(&asset, 8192).unwrap();
+        assert!(is_thumbnail);
+        assert_eq!(image.size(), UVec2::new(100, 20));
+        assert!(thumbnail.is_file());
+
+        fs::write(original, b"not a decodable PNG").unwrap();
+        let (cached, is_thumbnail) = storage.read_display_image(&asset, 8192).unwrap();
+        assert!(is_thumbnail);
+        assert_eq!(cached.data, image.data);
+    }
+
+    #[test]
+    fn saves_large_images_with_thumbnails_and_swaps_resolution_on_zoom() {
+        let directory = TestDirectory::new();
+        let (mut app, window) = test_app_at_scale(&directory.0, 4.0);
+        let original_size = UVec2::new(515, 257);
+        let large_id = add_sized_image(&mut app, 0.0, original_size, [100, 80, 60, 255]);
+        let small_id = add_sized_image(&mut app, 1.0, UVec2::splat(256), [60, 80, 100, 255]);
+        flush(&mut app, window);
+
+        let large = &board_image(&app, large_id).asset;
+        let small = &board_image(&app, small_id).asset;
+        assert!(large.pending.as_ref().unwrap().lock().unwrap().is_none());
+        assert!(directory.0.join(&large.path).is_file());
+        assert!(directory.0.join(&small.path).is_file());
+        assert_eq!(
+            fs::read_dir(directory.0.join(THUMBNAILS)).unwrap().count(),
+            1
+        );
+        drop(app);
+
+        let (mut app, _) = test_app_at_scale(&directory.0, 4.0);
+        wait_for_previews(&mut app);
+        let world = app.world_mut();
+        let entity = world
+            .query::<(Entity, &BoardImage)>()
+            .iter(world)
+            .find(|(_, image)| image.id == large_id)
+            .unwrap()
+            .0;
+        let thumbnail = world.get::<Sprite>(entity).unwrap().image.clone();
+        let camera = world
+            .query_filtered::<Entity, With<CanvasCamera>>()
+            .single(world)
+            .unwrap();
+        let preview = world.resource::<Assets<Image>>().get(&thumbnail).unwrap();
+        assert_eq!(preview.size(), UVec2::new(64, 32));
+        assert_eq!(preview.texture_descriptor.mip_level_count, 7);
+
+        let set_scale = |app: &mut App, scale| {
+            let mut projection = app.world_mut().get_mut::<Projection>(camera).unwrap();
+            let Projection::Orthographic(projection) = &mut *projection else {
+                unreachable!()
+            };
+            projection.scale = scale;
+        };
+        set_scale(&mut app, 1.0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let full_size = loop {
+            app.update();
+            let texture = &app.world().get::<Sprite>(entity).unwrap().image;
+            if *texture != thumbnail {
+                break texture.id();
+            }
+            assert!(Instant::now() < deadline, "the original did not load");
+            thread::sleep(Duration::from_millis(1));
+        };
+        let original = app
+            .world()
+            .resource::<Assets<Image>>()
+            .get(full_size)
+            .unwrap();
+        assert_eq!(original.size(), original_size);
+        assert_eq!(original.texture_descriptor.mip_level_count, 10);
+        assert!(!app.world().resource::<BoardStorage>().saving);
+
+        set_scale(&mut app, 4.0);
+        app.update();
+        let sprite = app.world().get::<Sprite>(entity).unwrap();
+        assert_eq!(sprite.image, thumbnail);
+        assert_eq!(sprite.custom_size, Some(Vec2::new(120.0, 80.0)));
+        assert!(!app.world().resource::<BoardStorage>().saving);
+
+        set_scale(&mut app, 1.0);
+        app.update();
+        assert_eq!(
+            app.world().get::<Sprite>(entity).unwrap().image.id(),
+            full_size
+        );
+    }
+
     #[test]
     fn restores_saved_geometry_order_and_transparent_pixels_with_shared_media() {
         let directory = TestDirectory::new();
         let (mut app, window) = test_app(&directory.0);
         let pixel = [255, 30, 80, 128];
-        let (front, front_id) = add_image(&mut app, 1.0, pixel);
-        let (_, back_id) = add_image(&mut app, 0.0, pixel);
-        let texture = app.world().get::<Sprite>(front).unwrap().image.clone();
-        app.world_mut()
+        let front_id = add_image(&mut app, 1.0, pixel);
+        let back_id = add_image(&mut app, 0.0, pixel);
+        app.update();
+        let world = app.world_mut();
+        let texture = world
+            .query::<(&BoardImage, &Sprite)>()
+            .iter(world)
+            .find(|(image, _)| image.id == front_id)
+            .unwrap()
+            .1
+            .image
+            .clone();
+        world
             .resource_mut::<Assets<Image>>()
             .get_mut(&texture)
             .unwrap()
@@ -522,7 +820,10 @@ mod tests {
 
         let manifest = directory.0.join("board.json");
         let before_move = fs::read(&manifest).unwrap();
-        assert_eq!(fs::read_dir(directory.0.join("assets")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(directory.0.join(ORIGINALS)).unwrap().count(),
+            1
+        );
 
         point_at(&mut app, window, 400.0, 300.0);
         button(&mut app, window, ButtonState::Pressed);
@@ -530,11 +831,7 @@ mod tests {
         app.update();
 
         assert_eq!(
-            app.world()
-                .get::<Transform>(front)
-                .unwrap()
-                .translation
-                .truncate(),
+            board_image(&app, front_id).geometry.translation.truncate(),
             Vec2::new(50.0, -20.0)
         );
         assert_eq!(fs::read(&manifest).unwrap(), before_move);
@@ -549,6 +846,7 @@ mod tests {
         drop(app);
 
         let (mut restored, _) = test_app(&directory.0);
+        wait_for_previews(&mut restored);
         let world = restored.world_mut();
         let mut query = world.query::<(&BoardImage, &Transform, &Sprite)>();
         let mut objects: Vec<_> = query.iter(world).collect();
@@ -571,22 +869,14 @@ mod tests {
         let directory = TestDirectory::new();
         let (mut app, window) = test_app(&directory.0);
         let manifest = directory.0.join("board.json");
-        let (previous, _) = add_image(&mut app, 0.0, [255, 0, 0, 255]);
+        let previous = add_image(&mut app, 0.0, [255, 0, 0, 255]);
         flush(&mut app, window);
         let last_save = fs::read(&manifest).unwrap();
-        let previous_asset = directory
-            .0
-            .join(&app.world().get::<BoardImage>(previous).unwrap().asset);
+        let previous_asset = directory.0.join(&board_image(&app, previous).asset.path);
 
-        let (image, id) = add_image(&mut app, 0.0, [0, 0, 0, 255]);
-        app.world_mut()
-            .get_mut::<Transform>(image)
-            .unwrap()
-            .translation
-            .x = 200.0;
-        let asset = directory
-            .0
-            .join(&app.world().get::<BoardImage>(image).unwrap().asset);
+        let id = add_image(&mut app, 0.0, [0, 0, 0, 255]);
+        set_image_x(&mut app, id, 200.0);
+        let asset = directory.0.join(&board_image(&app, id).asset.path);
         fs::create_dir(&asset).unwrap();
         point_at(&mut app, window, 400.0, 300.0);
         button(&mut app, window, ButtonState::Pressed);
@@ -609,24 +899,16 @@ mod tests {
         let directory = TestDirectory::new();
         let (mut app, window) = test_app(&directory.0);
         let pixel = [150, 20, 30, 255];
-        let (back, back_id) = add_image(&mut app, 0.0, pixel);
-        let (front, _) = add_image(&mut app, 1.0, pixel);
-        let (other, other_id) = add_image(&mut app, 2.0, [10, 20, 30, 255]);
-        app.world_mut()
-            .get_mut::<Transform>(other)
-            .unwrap()
-            .translation
-            .x = 200.0;
+        let back_id = add_image(&mut app, 0.0, pixel);
+        let front_id = add_image(&mut app, 1.0, pixel);
+        let other_id = add_image(&mut app, 2.0, [10, 20, 30, 255]);
+        set_image_x(&mut app, other_id, 200.0);
         flush(&mut app, window);
 
-        let image_path = |app: &App, entity| {
-            directory
-                .0
-                .join(&app.world().get::<BoardImage>(entity).unwrap().asset)
-        };
-        let shared = image_path(&app, back);
-        let other_file = image_path(&app, other);
-        assert_eq!(shared, image_path(&app, front));
+        let image_path = |app: &App, entity| directory.0.join(&board_image(app, entity).asset.path);
+        let shared = image_path(&app, back_id);
+        let other_file = image_path(&app, other_id);
+        assert_eq!(shared, image_path(&app, front_id));
         let shared_png = fs::read(&shared).unwrap();
 
         point_at(&mut app, window, 400.0, 300.0);
@@ -634,19 +916,24 @@ mod tests {
         button(&mut app, window, ButtonState::Released);
         press_key(&mut app, window, KeyCode::Backspace, false);
         app.update();
-        assert!(app.world().get_entity(front).is_err());
-        assert!(app.world().get_entity(back).is_ok());
+        assert!(
+            app.world()
+                .resource::<BoardImages>()
+                .get(front_id)
+                .is_none()
+        );
+        assert!(app.world().resource::<BoardImages>().get(back_id).is_some());
         assert!(shared.is_file());
 
         button(&mut app, window, ButtonState::Pressed);
         button(&mut app, window, ButtonState::Released);
         press_key(&mut app, window, KeyCode::Backspace, true);
         app.update();
-        assert!(app.world().get_entity(back).is_ok());
+        assert!(app.world().resource::<BoardImages>().get(back_id).is_some());
 
         press_key(&mut app, window, KeyCode::Delete, false);
         flush(&mut app, window);
-        assert!(app.world().get_entity(back).is_err());
+        assert!(app.world().resource::<BoardImages>().get(back_id).is_none());
         assert_eq!(fs::read(&shared).unwrap(), shared_png);
         assert!(other_file.is_file());
 
@@ -672,10 +959,8 @@ mod tests {
     fn deleting_an_image_during_autosave_is_flushed_on_close() {
         let directory = TestDirectory::new();
         let (mut app, window) = test_app(&directory.0);
-        let (image, _) = add_image(&mut app, 0.0, [255, 0, 0, 255]);
-        let asset = directory
-            .0
-            .join(&app.world().get::<BoardImage>(image).unwrap().asset);
+        let image = add_image(&mut app, 0.0, [255, 0, 0, 255]);
+        let asset = directory.0.join(&board_image(&app, image).asset.path);
         app.update();
         assert!(app.world().resource::<BoardStorage>().saving);
 
@@ -693,9 +978,9 @@ mod tests {
     fn reopening_ignores_pending_file_deletions_from_older_saves() {
         let directory = TestDirectory::new();
         let (mut app, window) = test_app(&directory.0);
-        let (image, _) = add_image(&mut app, 0.0, [255, 0, 0, 255]);
+        let image = add_image(&mut app, 0.0, [255, 0, 0, 255]);
         flush(&mut app, window);
-        let asset = app.world().get::<BoardImage>(image).unwrap().asset.clone();
+        let asset = board_image(&app, image).asset.path.clone();
         drop(app);
         let legacy_document = serde_json::json!({
             "format_version": 1,

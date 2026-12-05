@@ -1,0 +1,302 @@
+{
+  "adapter": "Apple M3 Max",
+  "backend": "Metal",
+  "board_images": 517,
+  "board_manifest_blake3": "e326ddbd962c0d2b44c6570a923ff5a80b6fba9bf1dcbfa1f3af5912a33030ac",
+  "measured_frames_per_run": 360,
+  "profile": "release",
+  "results": [
+    {
+      "center": [
+        220000.0,
+        -32500.0
+      ],
+      "pan_amplitude_world_units": [
+        0.0,
+        0.0
+      ],
+      "projection_scale_range": [
+        64.0,
+        64.0
+      ],
+      "runs": [
+        {
+          "cpu_update_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 1.774,
+            "p50": 1.445,
+            "p95": 1.631,
+            "p99": 1.68
+          },
+          "transparent_2d_draw_batches": [
+            69,
+            69
+          ],
+          "update_through_gpu_completion_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 3.896,
+            "p50": 2.138,
+            "p95": 3.374,
+            "p99": 3.6
+          },
+          "visible_board_images": [
+            75,
+            75
+          ]
+        },
+        {
+          "cpu_update_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 1.897,
+            "p50": 1.422,
+            "p95": 1.584,
+            "p99": 1.762
+          },
+          "transparent_2d_draw_batches": [
+            69,
+            69
+          ],
+          "update_through_gpu_completion_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 3.88,
+            "p50": 2.057,
+            "p95": 3.235,
+            "p99": 3.642
+          },
+          "visible_board_images": [
+            75,
+            75
+          ]
+        },
+        {
+          "cpu_update_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 1.753,
+            "p50": 1.414,
+            "p95": 1.574,
+            "p99": 1.674
+          },
+          "transparent_2d_draw_batches": [
+            69,
+            69
+          ],
+          "update_through_gpu_completion_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 3.988,
+            "p50": 2.058,
+            "p95": 3.322,
+            "p99": 3.682
+          },
+          "visible_board_images": [
+            75,
+            75
+          ]
+        }
+      ],
+      "scenario": "sparse_fixed"
+    },
+    {
+      "center": [
+        217500.0,
+        -7500.0
+      ],
+      "pan_amplitude_world_units": [
+        0.0,
+        0.0
+      ],
+      "projection_scale_range": [
+        64.0,
+        64.0
+      ],
+      "runs": [
+        {
+          "cpu_update_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 2.355,
+            "p50": 1.909,
+            "p95": 2.152,
+            "p99": 2.282
+          },
+          "transparent_2d_draw_batches": [
+            189,
+            189
+          ],
+          "update_through_gpu_completion_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 5.248,
+            "p50": 2.973,
+            "p95": 3.718,
+            "p99": 4.686
+          },
+          "visible_board_images": [
+            212,
+            212
+          ]
+        },
+        {
+          "cpu_update_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 2.19,
+            "p50": 1.884,
+            "p95": 2.079,
+            "p99": 2.141
+          },
+          "transparent_2d_draw_batches": [
+            189,
+            189
+          ],
+          "update_through_gpu_completion_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 4.764,
+            "p50": 2.936,
+            "p95": 3.645,
+            "p99": 4.059
+          },
+          "visible_board_images": [
+            212,
+            212
+          ]
+        },
+        {
+          "cpu_update_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 2.187,
+            "p50": 1.878,
+            "p95": 2.063,
+            "p99": 2.137
+          },
+          "transparent_2d_draw_batches": [
+            189,
+            189
+          ],
+          "update_through_gpu_completion_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 4.767,
+            "p50": 2.944,
+            "p95": 3.552,
+            "p99": 3.851
+          },
+          "visible_board_images": [
+            212,
+            212
+          ]
+        }
+      ],
+      "scenario": "dense_fixed"
+    },
+    {
+      "center": [
+        217500.0,
+        -7500.0
+      ],
+      "pan_amplitude_world_units": [
+        5000.0,
+        2500.0
+      ],
+      "projection_scale_range": [
+        32.0,
+        64.0
+      ],
+      "runs": [
+        {
+          "cpu_update_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 3.543,
+            "p50": 1.801,
+            "p95": 2.163,
+            "p99": 2.564
+          },
+          "transparent_2d_draw_batches": [
+            87,
+            191
+          ],
+          "update_through_gpu_completion_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 5.801,
+            "p50": 2.939,
+            "p95": 3.822,
+            "p99": 5.06
+          },
+          "visible_board_images": [
+            99,
+            215
+          ]
+        },
+        {
+          "cpu_update_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 3.397,
+            "p50": 1.778,
+            "p95": 2.109,
+            "p99": 2.389
+          },
+          "transparent_2d_draw_batches": [
+            87,
+            191
+          ],
+          "update_through_gpu_completion_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 5.626,
+            "p50": 2.89,
+            "p95": 3.746,
+            "p99": 4.954
+          },
+          "visible_board_images": [
+            99,
+            215
+          ]
+        },
+        {
+          "cpu_update_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 3.753,
+            "p50": 1.782,
+            "p95": 2.133,
+            "p99": 2.585
+          },
+          "transparent_2d_draw_batches": [
+            87,
+            191
+          ],
+          "update_through_gpu_completion_ms": {
+            "frames_over_120_hz_budget": 0,
+            "frames_over_60_hz_budget": 0,
+            "max": 5.953,
+            "p50": 2.886,
+            "p95": 3.827,
+            "p99": 5.011
+          },
+          "visible_board_images": [
+            99,
+            215
+          ]
+        }
+      ],
+      "scenario": "dense_zoom_pan"
+    }
+  ],
+  "scale_factor": 2.0,
+  "sprite_material_bindless": true,
+  "target_pixels": [
+    2560,
+    1600
+  ],
+  "warmup_frames_per_run": 120
+}

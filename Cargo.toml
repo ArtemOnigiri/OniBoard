@@ -3,6 +3,9 @@ name = "board"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+benchmark = []
+
 [dependencies]
 bevy = { version = "0.20", default-features = false, features = ["2d", "clipboard_image"] }
 blake3 = "1"

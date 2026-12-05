@@ -6,9 +6,11 @@ use std::{
 };
 
 use bevy::{prelude::Image, render::render_resource::TextureFormat};
-use image::{ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use super::super::images::{ORIGINALS, THUMBNAILS, image_from_rgba, make_thumbnail};
 
 const FORMAT_VERSION: u32 = 1;
 const MANIFEST: &str = "board.json";
@@ -51,7 +53,7 @@ impl BoardDocument {
                 return Err(invalid(format!("invalid geometry for item {}", item.id)).into());
             }
             let ItemContent::Image { asset } = &item.content;
-            validate_image_path(asset)?;
+            original_name(asset)?;
         }
         Ok(())
     }
@@ -76,7 +78,7 @@ pub(super) enum ItemContent {
 
 pub(super) struct BoardDirectory {
     pub root: PathBuf,
-    _lock: File,
+    lock: Option<File>,
 }
 
 impl BoardDirectory {
@@ -88,12 +90,27 @@ impl BoardDirectory {
             .truncate(false)
             .open(root.join(".lock"))?;
         lock.try_lock()?;
-        let assets = root.join("assets");
-        fs::create_dir_all(&assets)?;
-        if !fs::symlink_metadata(assets)?.is_dir() {
-            return Err(invalid("assets must be a directory inside the board").into());
+        for folder in ["assets", ORIGINALS, THUMBNAILS] {
+            let path = root.join(folder);
+            fs::create_dir_all(&path)?;
+            if !fs::symlink_metadata(path)?.is_dir() {
+                return Err(
+                    invalid(format!("{folder} must be a directory inside the board")).into(),
+                );
+            }
         }
-        Ok(Self { root, _lock: lock })
+        Ok(Self {
+            root,
+            lock: Some(lock),
+        })
+    }
+
+    pub(super) fn read_only(root: PathBuf) -> Self {
+        Self { root, lock: None }
+    }
+
+    pub(super) fn is_read_only(&self) -> bool {
+        self.lock.is_none()
     }
 
     pub(super) fn read_document(&self) -> Result<Option<BoardDocument>> {
@@ -118,74 +135,130 @@ impl BoardDirectory {
         })
     }
 
-    pub(super) fn read_image(&self, asset: &str, max_size: u32) -> Result<RgbaImage> {
-        validate_image_path(asset)?;
-        let path = self.root.join(asset);
-        if !fs::symlink_metadata(&path)?.is_file() {
-            return Err(invalid(format!("not a regular image file: {asset}")).into());
+    pub(super) fn read_display_image(&self, asset: &str, max_size: u32) -> Result<(Image, bool)> {
+        let filename = original_name(asset)?;
+        let original = self.root.join(asset);
+        require_file(&original)?;
+        let thumbnail_path = self.root.join(THUMBNAILS).join(filename);
+        let has_thumbnail = file_exists(&thumbnail_path)?;
+        if has_thumbnail && let Ok(image) = read_png(&thumbnail_path, max_size) {
+            return Ok((image, true));
         }
-        let mut reader =
-            ImageReader::with_format(BufReader::new(File::open(path)?), ImageFormat::Png);
-        let mut limits = Limits::no_limits();
-        limits.max_image_width = Some(max_size);
-        limits.max_image_height = Some(max_size);
-        reader.limits(limits);
-        Ok(reader.decode()?.into_rgba8())
+
+        let original = read_png(&original, max_size)?;
+        if let Some(thumbnail) = make_thumbnail(&original) {
+            if !self.is_read_only() {
+                write_png(&thumbnail_path, &thumbnail)?;
+            }
+            Ok((thumbnail, true))
+        } else {
+            Ok((original, false))
+        }
     }
 
-    pub(super) fn write_image(&self, asset: &str, image: &Image) -> Result<()> {
-        validate_image_path(asset)?;
+    pub(super) fn write_images(
+        &self,
+        asset: &str,
+        original: &Image,
+        thumbnail: Option<&Image>,
+    ) -> Result<()> {
+        let filename = original_name(asset)?;
         let path = self.root.join(asset);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => return Ok(()),
-            Ok(_) => return Err(invalid(format!("not a regular image file: {asset}")).into()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if !file_exists(&path)? {
+            write_png(&path, original)?;
         }
-
-        let width = image.width();
-        let height = image.height();
-        let pixels = image
-            .data
-            .as_deref()
-            .ok_or_else(|| invalid("image pixels unavailable"))?;
-        let expected = u64::from(width) * u64::from(height);
-        if !matches!(
-            image.texture_descriptor.format,
-            TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb
-        ) || expected.checked_mul(4) != Some(pixels.len() as u64)
-            || width == 0
-            || height == 0
-        {
-            return Err(invalid("expected packed RGBA8 pixels").into());
+        if let Some(thumbnail) = thumbnail {
+            let path = self.root.join(THUMBNAILS).join(filename);
+            if !file_exists(&path)? {
+                write_png(&path, thumbnail)?;
+            }
         }
-
-        atomic_write(&path, |file| {
-            image::codecs::png::PngEncoder::new(file).write_image(
-                pixels,
-                width,
-                height,
-                ExtendedColorType::Rgba8,
-            )?;
-            Ok(())
-        })
+        Ok(())
     }
 }
 
-fn validate_image_path(asset: &str) -> io::Result<()> {
-    let name = asset
-        .strip_prefix("assets/")
-        .and_then(|name| name.strip_suffix(".png"));
-    if name.is_some_and(|name| {
+pub(super) fn read_original(root: &Path, asset: &str, max_size: u32) -> Result<Image> {
+    original_name(asset)?;
+    let path = root.join(asset);
+    require_file(&path)?;
+    read_png(&path, max_size)
+}
+
+fn require_file(path: &Path) -> io::Result<()> {
+    if !file_exists(path)? {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            format!("missing image file: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn file_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(invalid(format!(
+            "not a regular image file: {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_png(path: &Path, max_size: u32) -> Result<Image> {
+    let mut reader = ImageReader::with_format(BufReader::new(File::open(path)?), ImageFormat::Png);
+    let mut limits = Limits::no_limits();
+    limits.max_image_width = Some(max_size);
+    limits.max_image_height = Some(max_size);
+    reader.limits(limits);
+    Ok(image_from_rgba(reader.decode()?.into_rgba8()))
+}
+
+fn write_png(path: &Path, image: &Image) -> Result<()> {
+    let width = image.width();
+    let height = image.height();
+    let pixels = image
+        .data
+        .as_deref()
+        .ok_or_else(|| invalid("image pixels unavailable"))?;
+    let expected = u64::from(width) * u64::from(height);
+    if !matches!(
+        image.texture_descriptor.format,
+        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb
+    ) || expected.checked_mul(4) != Some(pixels.len() as u64)
+        || width == 0
+        || height == 0
+    {
+        return Err(invalid("expected packed RGBA8 pixels").into());
+    }
+
+    atomic_write(path, |file| {
+        image::codecs::png::PngEncoder::new(file).write_image(
+            pixels,
+            width,
+            height,
+            ExtendedColorType::Rgba8,
+        )?;
+        Ok(())
+    })
+}
+
+fn original_name(asset: &str) -> io::Result<&str> {
+    asset
+        .rsplit_once('/')
+        .filter(|&(folder, name)| folder == ORIGINALS && valid_png_name(name))
+        .map(|(_, name)| name)
+        .ok_or_else(|| invalid(format!("invalid image path: {asset}")))
+}
+
+fn valid_png_name(filename: &str) -> bool {
+    filename.strip_suffix(".png").is_some_and(|name| {
         !name.is_empty()
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    }) {
-        Ok(())
-    } else {
-        Err(invalid(format!("invalid image path: {asset}")))
-    }
+    })
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

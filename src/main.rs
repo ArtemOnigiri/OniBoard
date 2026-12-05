@@ -5,6 +5,11 @@ use bevy::{prelude::*, window::WindowTheme, winit::WinitSettings};
 use canvas::CanvasPlugin;
 
 fn main() -> AppExit {
+    #[cfg(feature = "benchmark")]
+    if let Some(exit) = canvas::benchmark::run_if_requested() {
+        return exit;
+    }
+
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {

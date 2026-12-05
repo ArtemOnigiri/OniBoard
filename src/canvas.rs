@@ -1,7 +1,12 @@
+#[cfg(feature = "benchmark")]
+pub(crate) mod benchmark;
+mod board_images;
 mod history;
+mod image_debug;
 mod image_editing;
 mod images;
 mod persistence;
+mod quad_tree;
 mod rectangle_outline;
 
 use bevy::{
@@ -15,10 +20,10 @@ use bevy::{
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
 
-const BACKGROUND: Color = Color::srgb_u8(22, 23, 25);
+const BACKGROUND: Color = Color::srgb_u8(34, 34, 34);
 const GRID_DEPTH: f32 = -900.0;
 const MIN_SCALE: f32 = 1.0 / 64.0;
-const MAX_SCALE: f32 = 64.0;
+const MAX_SCALE: f32 = 256.0;
 const SCREEN_TO_WORLD: Vec2 = Vec2::new(1.0, -1.0);
 const SHORTCUT_MODIFIERS: [KeyCode; 2] = if cfg!(target_os = "macos") {
     [KeyCode::SuperLeft, KeyCode::SuperRight]
@@ -34,8 +39,10 @@ impl Plugin for CanvasPlugin {
         app.add_plugins(Material2dPlugin::<GridMaterial>::default())
             .add_plugins((
                 rectangle_outline::RectangleOutlinePlugin,
+                board_images::BoardImagesPlugin,
                 images::ImagePastePlugin,
                 image_editing::ImageEditingPlugin,
+                image_debug::ImageDebugPlugin,
                 persistence::BoardPersistencePlugin,
             ))
             .insert_resource(ClearColor(BACKGROUND))
@@ -77,7 +84,7 @@ fn setup_canvas(
         MeshMaterial2d(materials.add(GridMaterial {
             style: GridStyle {
                 background: BACKGROUND.to_linear(),
-                line_color: Color::srgb_u8(58, 60, 64).to_linear(),
+                line_color: Color::srgb_u8(51, 51, 51).to_linear(),
                 world_units_per_point: 1.0,
             },
         })),
@@ -239,7 +246,13 @@ mod tests {
         let (mut app, _, camera) = navigation_app(window);
         let cursor_offset = Vec2::new(200.0, 100.0);
 
-        for (delta, expected_scale) in [(1.0, 0.5), (-0.5, 1.0)] {
+        for (delta, expected_scale) in [
+            (1.0, 0.5),
+            (-0.5, 1.0),
+            (-0.9375, 16.0),
+            (-0.9375, 256.0),
+            (-0.5, 256.0),
+        ] {
             app.world_mut()
                 .write_message(WindowEvent::PinchGesture(PinchGesture(delta)));
             app.update();

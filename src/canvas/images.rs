@@ -1,55 +1,136 @@
+mod mipmaps;
+
 use std::{
     sync::{Arc, Mutex, mpsc},
     thread,
+    time::Duration,
 };
 
 use bevy::{
     asset::RenderAssetUsages,
     clipboard::{Clipboard, ClipboardError},
     prelude::*,
-    render::renderer::RenderDevice,
+    render::{
+        render_resource::{Extent3d, TextureDimension, TextureFormat},
+        renderer::RenderDevice,
+    },
     window::{PrimaryWindow, WindowCloseRequested},
     winit::EventLoopProxyWrapper,
 };
+use image::{RgbaImage, imageops};
 use uuid::Uuid;
 
 use super::{
-    CanvasCamera, SHORTCUT_MODIFIERS, cursor_offset,
-    history::{ImageEdit, ImageHistory, ImageSnapshot},
+    CanvasCamera, SHORTCUT_MODIFIERS,
+    board_images::{BoardImages, ImageAsset, ImageGeometry, ImageSnapshot},
+    cursor_offset,
+    history::{ImageEdit, ImageHistory},
     image_editing::EditImages,
     window_waker,
 };
 
 pub(super) struct ImagePastePlugin;
 
+pub(super) const ORIGINALS: &str = "assets/img";
+pub(super) const THUMBNAILS: &str = "assets/thumb";
+pub(super) const IMAGE_CACHE_KEEP_ALIVE: Duration = Duration::from_secs(5);
+pub(super) type PendingImage = Arc<Mutex<Option<ImagePixels>>>;
+
 #[derive(Clone, Component)]
 pub(super) struct BoardImage {
     pub id: Uuid,
     pub asset: String,
-    pub source: Arc<Image>,
+    pub pending: Option<PendingImage>,
+    pub thumbnail: Option<ImageThumbnail>,
 }
 
-impl BoardImage {
-    pub(super) fn prepare(image: Image) -> Option<(Self, Image)> {
+#[derive(Clone)]
+pub(super) struct ImageThumbnail {
+    pub handle: Handle<Image>,
+    pub size: UVec2,
+}
+
+pub(super) struct ImagePixels {
+    pub original: Image,
+    pub thumbnail: Option<Image>,
+    pub prepared_preview: Option<Image>,
+}
+
+impl ImagePixels {
+    pub(super) fn take_prepared_preview(&mut self) -> Option<(Image, bool)> {
+        Some((self.prepared_preview.take()?, self.thumbnail.is_some()))
+    }
+}
+
+pub(super) struct PreparedImage {
+    asset: String,
+    pixels: ImagePixels,
+}
+
+impl PreparedImage {
+    pub(super) fn new(image: Image) -> Option<Self> {
         let mut hash = blake3::Hasher::new();
         hash.update(&image.width().to_le_bytes());
         hash.update(&image.height().to_le_bytes());
         hash.update(image.data.as_deref()?);
-        let (source, texture) = split_image(image);
-        let item = Self {
-            id: Uuid::new_v4(),
-            asset: format!("assets/{}.png", hash.finalize()),
-            source,
-        };
-        Some((item, texture))
+        let thumbnail = make_thumbnail(&image);
+        let texture = render_texture(thumbnail.as_ref().unwrap_or(&image).clone());
+        Some(Self {
+            asset: format!("{ORIGINALS}/{}.png", hash.finalize()),
+            pixels: ImagePixels {
+                original: image,
+                thumbnail,
+                prepared_preview: Some(texture),
+            },
+        })
+    }
+
+    pub(super) fn into_asset(self) -> Arc<ImageAsset> {
+        Arc::new(ImageAsset {
+            path: self.asset,
+            pending: Some(Arc::new(Mutex::new(Some(self.pixels)))),
+        })
     }
 }
 
-pub(super) fn split_image(mut image: Image) -> (Arc<Image>, Image) {
-    let source = Arc::new(image.clone());
-    // Bevy can move the texture pixels into the render world without cloning them in the frame.
+pub(super) fn make_thumbnail(image: &Image) -> Option<Image> {
+    let size = image.size();
+    if size.max_element() <= 256 {
+        return None;
+    }
+    let size = (size / 8).max(UVec2::ONE);
+    let pixels = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+        image.width(),
+        image.height(),
+        image.data.as_deref()?,
+    )?;
+    Some(image_from_rgba(imageops::resize(
+        &pixels,
+        size.x,
+        size.y,
+        imageops::FilterType::Triangle,
+    )))
+}
+
+pub(super) fn image_from_rgba(pixels: RgbaImage) -> Image {
+    Image::new(
+        Extent3d {
+            width: pixels.width(),
+            height: pixels.height(),
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels.into_raw(),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    )
+}
+
+pub(super) fn render_texture(mut image: Image) -> Image {
+    // Bevy's default image sampler interpolates between the uploaded mip levels.
+    mipmaps::generate(&mut image);
     image.asset_usage = RenderAssetUsages::RENDER_WORLD;
-    (source, image)
+    image
 }
 
 #[derive(Resource, Default)]
@@ -58,7 +139,12 @@ pub(super) struct ImageLayers(f32);
 impl ImageLayers {
     pub(super) fn next(&mut self) -> f32 {
         let layer = self.0;
-        self.0 = (layer + 0.01).min(100.0);
+        self.0 = if layer < 100.0 {
+            (layer + 0.01).min(100.0)
+        } else {
+            // Keep distinct depths on large boards while reserving space for selection overlays.
+            layer.next_up().min(150.0)
+        };
         layer
     }
 }
@@ -71,13 +157,16 @@ impl Plugin for ImagePastePlugin {
                 Update,
                 (
                     paste_position.pipe(request_paste).run_if(paste_requested),
-                    place_images,
+                    place_images.in_set(PlaceImages),
                 )
                     .chain()
                     .after(EditImages),
             );
     }
 }
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PlaceImages;
 
 #[derive(Resource)]
 struct PasteWorker {
@@ -106,8 +195,7 @@ struct PastePosition {
 
 struct PreparedPaste {
     position: PastePosition,
-    item: BoardImage,
-    texture: Image,
+    image: PreparedImage,
 }
 
 fn start_paste_worker(
@@ -124,11 +212,8 @@ fn start_paste_worker(
         .name("board-paste".into())
         .spawn(move || {
             for (position, image) in jobs {
-                let paste = BoardImage::prepare(image).map(|(item, texture)| PreparedPaste {
-                    position,
-                    item,
-                    texture,
-                });
+                let paste =
+                    PreparedImage::new(image).map(|image| PreparedPaste { position, image });
                 if results.send(paste).is_err() {
                     break;
                 }
@@ -208,8 +293,7 @@ fn request_paste(
 
 fn place_images(
     worker: Option<ResMut<PasteWorker>>,
-    mut commands: Commands,
-    mut images: ResMut<Assets<Image>>,
+    mut images: ResMut<BoardImages>,
     mut layers: ResMut<ImageLayers>,
     mut history: ResMut<ImageHistory>,
     mut closing: MessageReader<WindowCloseRequested>,
@@ -229,7 +313,7 @@ fn place_images(
             Ok(paste) => {
                 worker.pending -= 1;
                 if let Some(paste) = paste {
-                    paste.spawn(&mut commands, &mut images, &mut layers, &mut history);
+                    paste.insert(&mut images, &mut layers, &mut history);
                 }
             }
             Err(mpsc::TryRecvError::Empty) => break,
@@ -242,10 +326,9 @@ fn place_images(
 }
 
 impl PreparedPaste {
-    fn spawn(
+    fn insert(
         self,
-        commands: &mut Commands,
-        images: &mut Assets<Image>,
+        images: &mut BoardImages,
         layers: &mut ImageLayers,
         history: &mut ImageHistory,
     ) {
@@ -255,7 +338,7 @@ impl PreparedPaste {
             center,
             scale,
         } = self.position;
-        let pixels = self.texture.size_f32();
+        let pixels = self.image.pixels.original.size_f32();
         if pixels.min_element() <= 0.0 {
             return;
         }
@@ -263,16 +346,15 @@ impl PreparedPaste {
         let display_size = pixels * fit;
         let max_offset = (viewport - display_size) * 0.5;
         let position = center + cursor.clamp(-max_offset, max_offset) * scale;
-        let sprite = Sprite {
-            custom_size: Some(display_size * scale),
-            ..Sprite::from_image(images.add(self.texture))
-        };
         let snapshot = ImageSnapshot {
-            image: self.item,
-            sprite,
-            transform: Transform::from_translation(position.extend(layers.next())),
+            id: Uuid::new_v4(),
+            asset: self.image.into_asset(),
+            geometry: ImageGeometry {
+                translation: position.extend(layers.next()),
+                size: display_size * scale,
+            },
         };
-        commands.spawn(snapshot.clone());
+        images.insert(snapshot.clone());
         history.record(ImageEdit::Insert(snapshot));
     }
 }
@@ -287,6 +369,7 @@ mod tests {
     };
 
     use crate::canvas::{
+        board_images::BoardImagesPlugin,
         history::HistoryStep,
         image_editing::{ImageEditingPlugin, tests::queue_history_key},
     };
@@ -302,13 +385,9 @@ mod tests {
     impl PasteFixture {
         fn finish_paste(&self) {
             let (position, image) = self.requests.try_recv().unwrap();
-            let (item, texture) = BoardImage::prepare(image).unwrap();
+            let image = PreparedImage::new(image).unwrap();
             self.results
-                .send(Some(PreparedPaste {
-                    position,
-                    item,
-                    texture,
-                }))
+                .send(Some(PreparedPaste { position, image }))
                 .unwrap();
         }
     }
@@ -325,7 +404,7 @@ mod tests {
             .init_resource::<TestClipboard>()
             .add_message::<WindowEvent>()
             .add_message::<WindowCloseRequested>()
-            .add_plugins(ImageEditingPlugin)
+            .add_plugins((BoardImagesPlugin, ImageEditingPlugin))
             .insert_resource(PasteWorker {
                 requests,
                 results: Mutex::new(responses),
@@ -348,7 +427,7 @@ mod tests {
                             },
                         )
                         .run_if(paste_requested),
-                    place_images,
+                    place_images.in_set(PlaceImages),
                 )
                     .chain()
                     .after(EditImages),
@@ -461,6 +540,11 @@ mod tests {
             .unwrap();
         assert_eq!(sprite.custom_size, Some(Vec2::new(300.0, 150.0)));
         assert_eq!(transform.translation, Vec3::new(80.0, 60.0, 0.0));
+        let thumbnail = world
+            .resource::<Assets<Image>>()
+            .get(&sprite.image)
+            .unwrap();
+        assert_eq!(thumbnail.texture_descriptor.mip_level_count, 8);
     }
 
     #[test]
@@ -477,7 +561,7 @@ mod tests {
         paste.finish_paste();
         app.update();
         let (item, sprite, transform) = images.single(app.world()).unwrap();
-        let original = (item.id, sprite.image.id(), sprite.custom_size, *transform);
+        let original = (item.id, sprite.custom_size, *transform);
 
         queue_history_key(&mut app, window, HistoryStep::Undo);
         app.update();
@@ -486,10 +570,7 @@ mod tests {
         queue_history_key(&mut app, window, HistoryStep::Redo);
         app.update();
         let (item, sprite, transform) = images.single(app.world()).unwrap();
-        assert_eq!(
-            (item.id, sprite.image.id(), sprite.custom_size, *transform),
-            original
-        );
+        assert_eq!((item.id, sprite.custom_size, *transform), original);
         let asset = app
             .world()
             .resource::<Assets<Image>>()

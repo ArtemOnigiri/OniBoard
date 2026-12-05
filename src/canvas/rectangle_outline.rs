@@ -2,11 +2,16 @@ use bevy::{ecs::system::EntityCommands, prelude::*, transform::TransformSystems}
 
 pub(super) struct RectangleOutlinePlugin;
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct LayoutRectangleOutlines;
+
 impl Plugin for RectangleOutlinePlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             PostUpdate,
-            layout_outlines.before(TransformSystems::Propagate),
+            layout_outlines
+                .in_set(LayoutRectangleOutlines)
+                .before(TransformSystems::Propagate),
         );
     }
 }
