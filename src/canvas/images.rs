@@ -33,6 +33,7 @@ use super::{
     board_images::{BoardImages, ImageAsset, ImageGeometry, ImageLayers, ImageSnapshot},
     history::{ImageEdit, ImageHistory},
     image_editing::EditImages,
+    video::{VIDEOS, VideoPreview, video_extension},
     window_waker,
 };
 
@@ -67,11 +68,13 @@ pub(super) enum ImagePixels {
         bytes: Vec<u8>,
         animation: Arc<GifAnimation>,
     },
+    Video(VideoPreview),
 }
 
 pub(super) enum PreviewPixels {
     Static(Image, bool),
     Gif(Arc<GifAnimation>),
+    Video(VideoPreview),
 }
 
 impl ImagePixels {
@@ -79,6 +82,7 @@ impl ImagePixels {
         match self {
             Self::Static { original, .. } => original.size(),
             Self::Gif { animation, .. } => animation.size(),
+            Self::Video(preview) => preview.poster.size(),
         }
     }
 
@@ -93,6 +97,7 @@ impl ImagePixels {
                 thumbnail.is_some(),
             )),
             Self::Gif { animation, .. } => Some(PreviewPixels::Gif(Arc::clone(animation))),
+            Self::Video(preview) => Some(PreviewPixels::Video(preview.clone())),
         }
     }
 }
@@ -126,6 +131,13 @@ impl PreparedImage {
         Ok(Self {
             asset: format!("{ORIGINALS}/{hash}.gif"),
             pixels: ImagePixels::Gif { bytes, animation },
+        })
+    }
+
+    pub(super) fn video(path: &Path, extension: &str, max_size: u32) -> io::Result<Self> {
+        Ok(Self {
+            asset: format!("{VIDEOS}/{}.{extension}", Uuid::new_v4()),
+            pixels: ImagePixels::Video(VideoPreview::import(path, extension, max_size)?),
         })
     }
 
@@ -230,10 +242,22 @@ impl ImageSource {
             Self::ClipboardGif(bytes) => PreparedImage::gif(bytes, max_size)
                 .inspect_err(|error| warn!("Could not paste GIF: {error}"))
                 .ok(),
-            Self::File(path) => read_file_image(&path, max_size)
-                .inspect_err(|error| warn!("Could not import image {}: {error}", path.display()))
-                .ok()
-                .flatten(),
+            Self::File(path) => {
+                if let Some(extension) = video_extension(&path) {
+                    PreparedImage::video(&path, extension, max_size)
+                        .inspect_err(|error| {
+                            warn!("Could not import video {}: {error}", path.display())
+                        })
+                        .ok()
+                } else {
+                    read_file_image(&path, max_size)
+                        .inspect_err(|error| {
+                            warn!("Could not import image {}: {error}", path.display())
+                        })
+                        .ok()
+                        .flatten()
+                }
+            }
         }?;
         Some(PreparedPlacement { position, image })
     }
@@ -454,6 +478,7 @@ impl PreparedPlacement {
         let snapshot = ImageSnapshot {
             id: Uuid::new_v4(),
             asset: self.image.into_asset(),
+            playback: Default::default(),
             geometry: ImageGeometry {
                 translation: position.extend(layers.next()),
                 size: display_size * scale,

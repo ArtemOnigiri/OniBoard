@@ -1,3 +1,4 @@
+mod camera;
 mod detail;
 mod store;
 
@@ -11,12 +12,15 @@ use std::{
 };
 
 use super::{
+    CanvasCamera,
     board_images::{
         BoardImages, ImageAsset, ImageGeometry, ImageLayers, ImageSnapshot, PreviewLoader,
         SyncVisibleImages,
     },
     image_editing::ImageSelection,
     images::{ImagePixels, PendingImage},
+    setup_canvas,
+    video::is_video,
     window_waker,
 };
 use bevy::{
@@ -34,7 +38,7 @@ pub(super) struct BoardPersistencePlugin;
 impl Plugin for BoardPersistencePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BoardPath>()
-            .add_systems(Startup, load_board)
+            .add_systems(Startup, load_board.after(setup_canvas))
             .add_systems(
                 PreUpdate,
                 Instant::now
@@ -42,7 +46,7 @@ impl Plugin for BoardPersistencePlugin {
                     .before(AssetTrackingSystems),
             )
             .add_systems(Update, detail::update_image_detail.after(SyncVisibleImages))
-            .add_systems(PostUpdate, autosave_board);
+            .add_systems(PostUpdate, (autosave_board, camera::track_camera));
     }
 }
 
@@ -82,7 +86,7 @@ struct BoardStorage {
     jobs: Option<mpsc::Sender<BoardSnapshot>>,
     results: Mutex<mpsc::Receiver<Result<()>>>,
     thread: Option<JoinHandle<()>>,
-    observed_revision: u64,
+    observed_revision: (u64, u64),
     saving: bool,
     dirty: bool,
     was_dragging: bool,
@@ -97,7 +101,7 @@ impl BoardStorage {
     fn start(
         directory: Arc<BoardDirectory>,
         mut saved: BoardDocument,
-        observed_revision: u64,
+        observed_revision: (u64, u64),
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let root = directory.root.clone();
@@ -177,6 +181,7 @@ fn load_board(
     mut board: ResMut<BoardImages>,
     mut layers: ResMut<ImageLayers>,
     mut window: Query<&mut Window, With<PrimaryWindow>>,
+    camera: Single<(&mut Transform, &mut Projection), With<CanvasCamera>>,
 ) {
     let max_size = device
         .as_ref()
@@ -206,16 +211,20 @@ fn load_board(
 
     let mut assets = HashMap::new();
     for item in &document.items {
-        let ItemContent::Image { asset } = &item.content;
+        let asset = item.content.asset();
         let asset = assets.entry(asset).or_insert_with(|| {
             Arc::new(ImageAsset {
-                path: asset.clone(),
+                path: asset.to_owned(),
                 pending: None,
             })
         });
         board.insert(ImageSnapshot {
             id: item.id,
             asset: Arc::clone(asset),
+            playback: match &item.content {
+                ItemContent::Video { playback, .. } => playback.normalized(),
+                ItemContent::Image { .. } => Default::default(),
+            },
             geometry: ImageGeometry {
                 translation: Vec3::new(item.x, item.y, layers.next()),
                 size: Vec2::new(item.width, item.height),
@@ -240,11 +249,19 @@ fn load_board(
     if path_options.read_only {
         return;
     }
+    let (mut transform, mut projection) = camera.into_inner();
+    if let Projection::Orthographic(projection) = &mut *projection {
+        commands.insert_resource(camera::CameraStorage::restore(
+            Arc::clone(&directory),
+            &mut transform,
+            projection,
+        ));
+    }
     info!("Board saves to {}", directory.root.display());
     match BoardStorage::start(
         directory,
         document,
-        board.revision(),
+        board.save_revision(),
         window_waker(proxy.as_deref()),
     ) {
         Ok(storage) => commands.insert_resource(storage),
@@ -294,14 +311,14 @@ fn autosave_board(
     mut window: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     let Some(mut storage) = storage else { return };
-    let edited =
-        std::mem::replace(&mut storage.observed_revision, board.revision()) != board.revision();
+    let revision = board.save_revision();
+    let edited = std::mem::replace(&mut storage.observed_revision, revision) != revision;
     let closing = closing.read().count() > 0;
     let exiting = exiting.read().count() > 0;
     let flush = closing || exiting;
     let dragging = selection.is_dragging();
     let finished_drag = std::mem::replace(&mut storage.was_dragging, dragging) && !dragging;
-    storage.dirty |= edited;
+    storage.dirty |= edited || (flush && board.has_videos());
 
     let queued_edits = storage.dirty;
     let completed = if let Some(result) = storage.completed_save(flush) {
@@ -340,8 +357,15 @@ fn board_snapshot(board: &BoardImages) -> BoardSnapshot {
             y: translation.y,
             width: size.x,
             height: size.y,
-            content: ItemContent::Image {
-                asset: object.asset.path.clone(),
+            content: if is_video(&object.asset.path) {
+                ItemContent::Video {
+                    asset: object.asset.path.clone(),
+                    playback: object.playback,
+                }
+            } else {
+                ItemContent::Image {
+                    asset: object.asset.path.clone(),
+                }
             },
         });
         if let Some(pending) = &object.asset.pending
@@ -366,8 +390,8 @@ fn write_board(
         return Ok(());
     }
     for (path, pending) in images {
-        let mut pending = pending.lock().unwrap();
-        match pending.as_ref() {
+        let mut pixels = pending.lock().unwrap();
+        match pixels.as_ref() {
             Some(ImagePixels::Static {
                 original,
                 thumbnail,
@@ -376,9 +400,16 @@ fn write_board(
                 directory.write_images(&path, original, thumbnail.as_ref())?;
             }
             Some(ImagePixels::Gif { bytes, .. }) => directory.write_gif(&path, bytes)?,
+            Some(ImagePixels::Video(preview)) => {
+                let clip = Arc::clone(&preview.clip);
+                drop(pixels);
+                directory.write_video(&path, &clip)?;
+                *pending.lock().unwrap() = None;
+                continue;
+            }
             None => continue,
         }
-        *pending = None;
+        *pixels = None;
     }
     directory.write_document(&document)?;
     *saved = document;
@@ -429,11 +460,14 @@ mod tests {
 
     use super::*;
     use crate::canvas::{
-        CanvasCamera,
+        GridMaterial,
         board_images::BoardImagesPlugin,
         history::HistoryStep,
         image_editing::{ImageEditingPlugin, tests::queue_history_key},
         images::{BoardImage, ORIGINALS, PreparedImage, THUMBNAILS, test_gif},
+        video::{
+            VideoAction, VideoPlayback, VideoPlayer, add_headless_video_players, write_test_video,
+        },
     };
 
     struct TestDirectory(PathBuf);
@@ -462,6 +496,7 @@ mod tests {
             .init_asset::<Image>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<ColorMaterial>>()
+            .init_resource::<Assets<GridMaterial>>()
             .insert_resource(BoardPath {
                 root: Some(root.to_owned()),
                 read_only: false,
@@ -472,7 +507,21 @@ mod tests {
                 BoardImagesPlugin,
                 ImageEditingPlugin,
                 BoardPersistencePlugin,
-            ));
+            ))
+            .add_systems(Startup, setup_canvas);
+        if scale != 1.0 {
+            app.add_systems(
+                Startup,
+                (move |mut camera: Single<&mut Projection, With<CanvasCamera>>| {
+                    let Projection::Orthographic(projection) = &mut **camera else {
+                        panic!("expected an orthographic camera");
+                    };
+                    projection.scale = scale;
+                })
+                .after(setup_canvas)
+                .before(load_board),
+            );
+        }
         let window = app
             .world_mut()
             .spawn((
@@ -484,14 +533,6 @@ mod tests {
                 },
             ))
             .id();
-        app.world_mut().spawn((
-            Camera2d,
-            CanvasCamera,
-            Projection::Orthographic(OrthographicProjection {
-                scale,
-                ..OrthographicProjection::default_2d()
-            }),
-        ));
         app.update();
         (app, window)
     }
@@ -518,6 +559,7 @@ mod tests {
             .insert(ImageSnapshot {
                 id,
                 asset: PreparedImage::new(image).unwrap().into_asset(),
+                playback: Default::default(),
                 geometry: ImageGeometry {
                     translation: Vec3::new(0.0, 0.0, depth),
                     size: Vec2::new(120.0, 80.0),
@@ -598,6 +640,105 @@ mod tests {
     }
 
     #[test]
+    fn restores_paused_video_position_and_volume_after_reopening() {
+        let directory = TestDirectory::new();
+        let original = directory.0.join("source.MP4");
+        if !write_test_video(&original) {
+            return;
+        }
+        let expected = fs::read(&original).unwrap();
+        let (mut app, window) = test_app(&directory.0);
+        add_headless_video_players(&mut app);
+        let asset = PreparedImage::video(&original, "mp4", 1024)
+            .unwrap()
+            .into_asset();
+        fs::remove_file(&original).unwrap();
+        let geometry = ImageGeometry {
+            translation: Vec3::ZERO,
+            size: Vec2::new(96.0, 54.0),
+        };
+        let id = Uuid::new_v4();
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .insert(ImageSnapshot {
+                id,
+                asset: Arc::clone(&asset),
+                geometry,
+                playback: Default::default(),
+            });
+        flush(&mut app, window);
+        assert_eq!(fs::read(directory.0.join(&asset.path)).unwrap(), expected);
+        assert!(
+            matches!(&read_manifest(&directory.0).items[0].content, ItemContent::Video { asset: path, playback } if *path == asset.path && playback.is_default())
+        );
+
+        let saved = VideoPlayback {
+            position: 1.5,
+            volume: 0.25,
+        };
+        app.world_mut().write_message(VideoAction::Seek(id, 0.75));
+        app.world_mut()
+            .write_message(VideoAction::Volume(id, saved.volume));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.update();
+            let manifest = read_manifest(&directory.0);
+            if matches!(&manifest.items[0].content, ItemContent::Video { playback, .. } if *playback == saved)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "playback changes did not autosave"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(app);
+
+        let (mut reopened, reopened_window) = test_app(&directory.0);
+        add_headless_video_players(&mut reopened);
+        wait_for_previews(&mut reopened);
+        assert_eq!(board_image(&reopened, id).geometry, geometry);
+        assert_eq!(board_image(&reopened, id).playback, saved);
+        let mut query = reopened.world_mut().query::<(&VideoPlayer, &Sprite)>();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let world = reopened.world();
+            let (player, sprite) = query.single(world).unwrap();
+            assert!(!player.is_playing());
+            assert_eq!(player.playback(), saved);
+            let images = world.resource::<Assets<Image>>();
+            let pixels = images.get(&sprite.image).unwrap().data.as_ref().unwrap();
+            if pixels[2] > 200 && pixels[0] < 20 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the paused frame at the saved position did not load"
+            );
+            thread::sleep(Duration::from_millis(1));
+            reopened.update();
+        }
+
+        reopened.world_mut().write_message(VideoAction::Toggle(id));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while board_image(&reopened, id).playback.position <= saved.position {
+            assert!(
+                Instant::now() < deadline,
+                "video did not resume from its saved position"
+            );
+            reopened.update();
+            thread::sleep(Duration::from_millis(1));
+        }
+        flush(&mut reopened, reopened_window);
+        let stopped = board_image(&reopened, id).playback;
+        assert_eq!(stopped.volume, saved.volume);
+        assert!(
+            matches!(&read_manifest(&directory.0).items[0].content, ItemContent::Video { playback, .. } if *playback == stopped)
+        );
+    }
+
+    #[test]
     fn saves_original_gif_bytes_and_loads_the_animation_after_reopening() {
         let directory = TestDirectory::new();
         let (mut app, window) = test_app(&directory.0);
@@ -612,6 +753,7 @@ mod tests {
             .insert(ImageSnapshot {
                 id,
                 asset,
+                playback: Default::default(),
                 geometry: ImageGeometry {
                     translation: Vec3::ZERO,
                     size: Vec2::new(120.0, 60.0),
@@ -637,23 +779,49 @@ mod tests {
     }
 
     #[test]
-    fn autosaves_offscreen_images_and_camera_changes_leave_the_document_clean() {
+    fn restores_the_camera_without_changing_the_board_document() {
         let directory = TestDirectory::new();
         let (mut app, window) = test_app(&directory.0);
         let id = add_image(&mut app, 0.0, [20, 40, 80, 255]);
         set_image_x(&mut app, id, 20_000.0);
         flush(&mut app, window);
         assert_eq!(read_manifest(&directory.0).items[0].id, id);
+        let manifest = directory.0.join("board.json");
+        let saved_document = fs::read(&manifest).unwrap();
         let world = app.world_mut();
         let mut sprites = world.query::<&BoardImage>();
         assert_eq!(sprites.iter(world).count(), 0);
         assert!(world.resource::<Assets<Image>>().is_empty());
-        let mut camera = world.query_filtered::<&mut Transform, With<CanvasCamera>>();
-        camera.single_mut(world).unwrap().translation.x = 20_000.0;
+        let mut camera =
+            world.query_filtered::<(&mut Transform, &mut Projection), With<CanvasCamera>>();
+        let (mut transform, mut projection) = camera.single_mut(world).unwrap();
+        let center = Vec2::new(20_000.0, -200.0);
+        let scale = 2.5;
+        transform.translation = center.extend(transform.translation.z);
+        let Projection::Orthographic(projection) = &mut *projection else {
+            panic!("expected an orthographic camera");
+        };
+        projection.scale = scale;
         app.update();
         assert_eq!(sprites.single(app.world()).unwrap().id, id);
         let storage = app.world().resource::<BoardStorage>();
         assert!(!storage.dirty && !storage.saving);
+        app.world_mut().clear_all();
+        drop(app);
+
+        assert_eq!(fs::read(manifest).unwrap(), saved_document);
+        let (mut reopened, _) = test_app(&directory.0);
+        let world = reopened.world_mut();
+        let (transform, projection) = world
+            .query_filtered::<(&Transform, &Projection), With<CanvasCamera>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(transform.translation.truncate(), center);
+        let Projection::Orthographic(projection) = projection else {
+            panic!("expected an orthographic camera");
+        };
+        assert_eq!(projection.scale, scale);
+        assert_eq!(world.query::<&BoardImage>().single(world).unwrap().id, id);
     }
 
     #[test]

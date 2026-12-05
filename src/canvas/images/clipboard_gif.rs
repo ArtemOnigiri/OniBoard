@@ -49,14 +49,18 @@ fn is_gif(bytes: &[u8]) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(super) fn read_files() -> Vec<PathBuf> {
+    use crate::canvas::video::video_extension;
+
     arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.get().file_list())
         .unwrap_or_default()
         .into_iter()
         .filter(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+            video_extension(path).is_some()
+                || path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
         })
         .collect()
 }

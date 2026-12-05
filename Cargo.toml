@@ -7,7 +7,7 @@ edition = "2024"
 benchmark = []
 
 [dependencies]
-bevy = { version = "0.20", default-features = false, features = ["2d", "clipboard_image"] }
+bevy = { version = "0.20", default-features = false, features = ["2d", "bevy_audio", "clipboard_image"] }
 blake3 = "1"
 directories = "6"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }

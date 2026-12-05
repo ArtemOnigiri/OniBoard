@@ -15,6 +15,7 @@ use super::super::images::{
     GifAnimation, ORIGINALS, PreviewPixels, THUMBNAILS, image_from_rgba, make_thumbnail,
     read_gif_bytes, render_texture,
 };
+use super::super::video::{VIDEOS, VideoClip, VideoPlayback, VideoPreview, video_extension};
 
 const FORMAT_VERSION: u32 = 1;
 const MANIFEST: &str = "board.json";
@@ -56,8 +57,14 @@ impl BoardDocument {
             {
                 return Err(invalid(format!("invalid geometry for item {}", item.id)).into());
             }
-            let ItemContent::Image { asset } = &item.content;
-            original_name(asset)?;
+            match &item.content {
+                ItemContent::Image { asset } => {
+                    original_name(asset)?;
+                }
+                ItemContent::Video { asset, .. } => {
+                    video_name(asset)?;
+                }
+            }
         }
         Ok(())
     }
@@ -77,7 +84,22 @@ pub(super) struct BoardItem {
 #[derive(Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum ItemContent {
-    Image { asset: String },
+    Image {
+        asset: String,
+    },
+    Video {
+        asset: String,
+        #[serde(default, skip_serializing_if = "VideoPlayback::is_default")]
+        playback: VideoPlayback,
+    },
+}
+
+impl ItemContent {
+    pub(super) fn asset(&self) -> &str {
+        match self {
+            Self::Image { asset } | Self::Video { asset, .. } => asset,
+        }
+    }
 }
 
 pub(super) struct BoardDirectory {
@@ -94,7 +116,7 @@ impl BoardDirectory {
             .truncate(false)
             .open(root.join(".lock"))?;
         lock.try_lock()?;
-        for folder in ["assets", ORIGINALS, THUMBNAILS] {
+        for folder in ["assets", ORIGINALS, THUMBNAILS, VIDEOS] {
             let path = root.join(folder);
             fs::create_dir_all(&path)?;
             if !fs::symlink_metadata(path)?.is_dir() {
@@ -161,6 +183,12 @@ impl BoardDirectory {
     }
 
     pub(super) fn read_preview(&self, asset: &str, max_size: u32) -> Result<PreviewPixels> {
+        if super::super::video::is_video(asset) {
+            video_name(asset)?;
+            let path = self.root.join(asset);
+            require_file(&path)?;
+            return Ok(PreviewPixels::Video(VideoPreview::restore(path, max_size)?));
+        }
         if original_name(asset)?.ends_with(".gif") {
             let path = self.root.join(asset);
             require_file(&path)?;
@@ -178,6 +206,16 @@ impl BoardDirectory {
         if !file_exists(&path)? {
             atomic_write(&path, |file| Ok(file.write_all(bytes)?))?;
         }
+        Ok(())
+    }
+
+    pub(super) fn write_video(&self, asset: &str, clip: &VideoClip) -> Result<()> {
+        video_name(asset)?;
+        let path = self.root.join(asset);
+        if !file_exists(&path)? {
+            atomic_write(&path, |file| Ok(clip.copy_to(file)?))?;
+        }
+        clip.mark_saved(path);
         Ok(())
     }
 
@@ -213,7 +251,7 @@ fn require_file(path: &Path) -> io::Result<()> {
     if !file_exists(path)? {
         return Err(io::Error::new(
             ErrorKind::NotFound,
-            format!("missing image file: {}", path.display()),
+            format!("missing asset file: {}", path.display()),
         ));
     }
     Ok(())
@@ -223,7 +261,7 @@ fn file_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => Ok(true),
         Ok(_) => Err(invalid(format!(
-            "not a regular image file: {}",
+            "not a regular asset file: {}",
             path.display()
         ))),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -279,19 +317,34 @@ fn original_name(asset: &str) -> io::Result<&str> {
 
 fn valid_image_name(filename: &str) -> bool {
     filename.rsplit_once('.').is_some_and(|(name, extension)| {
-        matches!(extension, "png" | "gif")
-            && !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        matches!(extension, "png" | "gif") && valid_asset_stem(name)
     })
+}
+
+fn video_name(asset: &str) -> io::Result<&str> {
+    asset
+        .rsplit_once('/')
+        .filter(|&(folder, name)| folder == VIDEOS && video_extension(Path::new(name)).is_some())
+        .map(|(_, name)| name)
+        .filter(|name| {
+            name.rsplit_once('.')
+                .is_some_and(|(stem, _)| valid_asset_stem(stem))
+        })
+        .ok_or_else(|| invalid(format!("invalid video path: {asset}")))
+}
+
+fn valid_asset_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message.into())
 }
 
-fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(super) fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let parent = path.parent().expect("saved files have a parent directory");
     let temporary = parent.join(format!(".write-{}", Uuid::new_v4()));
     let mut file = File::create_new(&temporary)?;

@@ -9,6 +9,7 @@ mod images;
 mod persistence;
 mod quad_tree;
 mod rectangle_outline;
+mod video;
 
 use bevy::{
     asset::embedded_asset,
@@ -45,6 +46,7 @@ impl Plugin for CanvasPlugin {
                 image_editing::ImageEditingPlugin,
                 image_debug::ImageDebugPlugin,
                 persistence::BoardPersistencePlugin,
+                video::VideoPlugin,
             ))
             .insert_resource(ClearColor(BACKGROUND))
             .add_systems(Startup, setup_canvas)

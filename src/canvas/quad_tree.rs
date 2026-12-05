@@ -40,6 +40,13 @@ impl Bounds {
         }
     }
 
+    pub(super) fn extend_y(self, below: f32, above: f32) -> Self {
+        Self {
+            min: self.min - DVec2::Y * f64::from(below),
+            max: self.max + DVec2::Y * f64::from(above),
+        }
+    }
+
     pub(super) fn center(self) -> DVec2 {
         (self.min + self.max) * 0.5
     }

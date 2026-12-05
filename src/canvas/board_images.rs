@@ -14,13 +14,14 @@ pub(super) use preview::PreviewLoader;
 
 use super::{
     CanvasCamera,
-    image_editing::EditImages,
+    image_editing::{EditImages, ImageSelection},
     images::{
         BoardImage, GifAnimation, IMAGE_CACHE_KEEP_ALIVE, ImageThumbnail, PendingImage,
         PlaceImages, PreviewPixels,
     },
     navigate_canvas,
     quad_tree::{Bounds, QuadTree},
+    video::{VideoClip, VideoPlayback, VideoPlayer, control_reach, controls_bounds, is_video},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +54,7 @@ pub(super) struct ImageSnapshot {
     pub id: Uuid,
     pub asset: Arc<ImageAsset>,
     pub geometry: ImageGeometry,
+    pub playback: VideoPlayback,
 }
 
 impl ImageSnapshot {
@@ -70,6 +72,8 @@ pub(super) struct BoardImages {
     images: HashMap<Uuid, ImageSnapshot>,
     index: QuadTree,
     revision: u64,
+    playback_revision: u64,
+    video_count: usize,
 }
 
 impl BoardImages {
@@ -77,12 +81,39 @@ impl BoardImages {
         self.revision
     }
 
+    pub(super) fn save_revision(&self) -> (u64, u64) {
+        (self.revision, self.playback_revision)
+    }
+
+    pub(super) fn update_video_playback(
+        &mut self,
+        id: Uuid,
+        playback: VideoPlayback,
+        checkpoint: bool,
+    ) {
+        if let Some(item) = self.images.get_mut(&id) {
+            // Keep the latest frame for closing and viewport changes without requesting a save per frame.
+            item.playback = playback;
+            self.playback_revision += u64::from(checkpoint);
+        }
+    }
+
     pub(super) fn get(&self, id: Uuid) -> Option<&ImageSnapshot> {
         self.images.get(&id)
     }
 
+    pub(super) fn at(&self, point: Vec2) -> Option<&ImageSnapshot> {
+        self.query(Bounds::centered(point, Vec2::ZERO))
+            .into_iter()
+            .max_by(|left, right| left.compare_depth(right))
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = &ImageSnapshot> {
         self.images.values()
+    }
+
+    pub(super) fn has_videos(&self) -> bool {
+        self.video_count > 0
     }
 
     pub(super) fn insert(&mut self, image: ImageSnapshot) {
@@ -91,8 +122,10 @@ impl BoardImages {
         }
         let id = image.id;
         let bounds = image.geometry.bounds();
+        self.video_count += usize::from(is_video(&image.asset.path));
         if let Some(previous) = self.images.insert(id, image) {
             self.index.remove(id, previous.geometry.bounds());
+            self.video_count -= usize::from(is_video(&previous.asset.path));
         }
         self.index.insert(id, bounds);
         self.revision += 1;
@@ -101,6 +134,7 @@ impl BoardImages {
     pub(super) fn remove(&mut self, id: Uuid) -> Option<ImageSnapshot> {
         let image = self.images.remove(&id)?;
         self.index.remove(id, image.geometry.bounds());
+        self.video_count -= usize::from(is_video(&image.asset.path));
         self.revision += 1;
         Some(image)
     }
@@ -139,10 +173,10 @@ impl ImageLayers {
     pub(super) fn next(&mut self) -> f32 {
         let layer = self.0;
         self.0 = if layer < 100.0 {
-            (layer + 0.01).min(100.0)
+            layer + 0.01
         } else {
-            // Keep distinct depths on large boards while reserving space for selection overlays.
-            layer.next_up().min(150.0)
+            // Keep room for video controls between items, and for selection overlays above them.
+            layer.next_up().next_up().next_up().next_up().min(150.0)
         };
         layer
     }
@@ -180,6 +214,7 @@ impl Plugin for BoardImagesPlugin {
 #[derive(Default, Resource)]
 struct BoardView {
     viewport: Option<Bounds>,
+    control_view: Option<(f32, Option<Uuid>)>,
     revision: u64,
     previews: HashMap<String, CachedPreview>,
     next_expiry: Option<Instant>,
@@ -201,6 +236,7 @@ struct PreviewTexture {
     handle: Handle<Image>,
     thumbnail_size: Option<UVec2>,
     gif: Option<PlayingGif>,
+    video: Option<Arc<VideoClip>>,
 }
 
 struct PlayingGif {
@@ -216,6 +252,7 @@ impl PreviewTexture {
                 thumbnail_size: is_thumbnail.then(|| image.size()),
                 handle: textures.add(image),
                 gif: None,
+                video: None,
             },
             PreviewPixels::Gif(animation) => Self {
                 thumbnail_size: None,
@@ -225,6 +262,13 @@ impl PreviewTexture {
                     start: Instant::now(),
                     frame: 0,
                 }),
+                video: None,
+            },
+            PreviewPixels::Video(preview) => Self {
+                handle: textures.add((*preview.poster).clone()),
+                thumbnail_size: None,
+                gif: None,
+                video: Some(preview.clip),
             },
         }
     }
@@ -266,6 +310,7 @@ fn sync_visible_images(
     (mut view, mut textures): (ResMut<BoardView>, ResMut<Assets<Image>>),
     mut sprites: Query<(Entity, &BoardImage, &mut Transform, &mut Sprite), Without<CanvasCamera>>,
     loader: Option<Res<PreviewLoader>>,
+    selection: Option<Res<ImageSelection>>,
 ) {
     let (camera, Projection::Orthographic(projection)) = *camera else {
         return;
@@ -273,14 +318,35 @@ fn sync_visible_images(
     let size = window.size() * projection.scale;
     let viewport = (window.visible && size.min_element() > 0.0 && size.is_finite())
         .then(|| Bounds::centered(camera.translation.truncate(), size));
+    let open_volume = selection.and_then(|selection| selection.volume_popup());
+    let control_view = viewport
+        .filter(|_| board.has_videos())
+        .map(|_| (projection.scale, open_volume));
     let board_changed = view.revision != board.revision();
-    if !board_changed && view.viewport == viewport {
+    if !board_changed && view.viewport == viewport && view.control_view == control_view {
         return;
     }
 
     let visible = viewport.map_or_else(Vec::new, |area| {
-        let mut visible = board.query(area);
-        visible.retain(|image| area.overlaps(image.geometry.bounds()));
+        let scale = projection.scale;
+        let reach = if board.has_videos() {
+            control_reach(scale, open_volume.is_some())
+        } else {
+            0.0
+        };
+        let below = if open_volume.is_some() { reach } else { 0.0 };
+        let bottom = camera.translation.y - size.y * 0.5;
+        let mut visible = board.query(area.extend_y(below, reach));
+        visible.retain(|image| {
+            area.overlaps(image.geometry.bounds())
+                || is_video(&image.asset.path)
+                    && area.overlaps(controls_bounds(
+                        image.geometry.rect(),
+                        scale,
+                        bottom,
+                        open_volume == Some(image.id),
+                    ))
+        });
         visible
     });
     let mut entering: HashSet<_> = visible.iter().map(|image| image.id).collect();
@@ -355,25 +421,36 @@ fn sync_visible_images(
             ..default()
         };
         let mut visibility = Visibility::Hidden;
-        if let PreviewState::Ready(preview) = &view.previews[&image.asset.path].state {
+        let video = if let PreviewState::Ready(preview) = &view.previews[&image.asset.path].state {
             preview.show(&mut object, &mut sprite, &mut visibility);
-        }
-        commands.spawn((
+            preview
+                .video
+                .as_ref()
+                .map(|clip| VideoPlayer::new(Arc::clone(clip)))
+        } else {
+            None
+        };
+        let mut entity = commands.spawn((
             object,
             Transform::from_translation(translation),
             sprite,
             visibility,
         ));
+        if let Some(video) = video {
+            entity.insert(video);
+        }
     }
     view.viewport = viewport;
+    view.control_view = control_view;
     view.revision = board.revision();
 }
 
 fn apply_previews(
+    mut commands: Commands,
     loader: Option<Res<PreviewLoader>>,
     mut view: ResMut<BoardView>,
     mut textures: ResMut<Assets<Image>>,
-    mut sprites: Query<(&mut BoardImage, &mut Sprite, &mut Visibility)>,
+    mut sprites: Query<(Entity, &mut BoardImage, &mut Sprite, &mut Visibility)>,
 ) {
     let Some(loader) = loader else { return };
     let mut loaded = HashSet::new();
@@ -396,11 +473,16 @@ fn apply_previews(
         };
     }
     if !loaded.is_empty() {
-        for (mut image, mut sprite, mut visibility) in &mut sprites {
+        for (entity, mut image, mut sprite, mut visibility) in &mut sprites {
             if loaded.contains(&image.asset)
                 && let PreviewState::Ready(preview) = &view.previews[&image.asset].state
             {
                 preview.show(&mut image, &mut sprite, &mut visibility);
+                if let Some(clip) = &preview.video {
+                    commands
+                        .entity(entity)
+                        .insert(VideoPlayer::new(Arc::clone(clip)));
+                }
             }
         }
     }
@@ -527,6 +609,7 @@ mod tests {
                 .insert(ImageSnapshot {
                     id,
                     geometry,
+                    playback: Default::default(),
                     asset: Arc::new(ImageAsset {
                         path: id.to_string(),
                         pending: Some(Arc::new(Mutex::new(Some(ImagePixels::Static {

@@ -1,0 +1,524 @@
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, Thread},
+    time::{Duration, Instant},
+};
+
+use bevy::{
+    asset::RenderAssetUsages,
+    prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+};
+use serde::Deserialize;
+use uuid::Uuid;
+
+const VIDEO_CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg";
+const MAX_VIDEO_EDGE: u32 = 1280;
+
+pub(in crate::canvas) const VIDEOS: &str = "assets/video";
+
+pub(in crate::canvas) fn video_extension(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?;
+    [
+        "mp4", "mov", "m4v", "webm", "mkv", "avi", "mts", "m2ts", "mpg", "mpeg", "flv", "ogv",
+    ]
+    .into_iter()
+    .find(|known| extension.eq_ignore_ascii_case(known))
+}
+
+pub(in crate::canvas) fn is_video(asset: &str) -> bool {
+    asset
+        .strip_prefix(VIDEOS)
+        .is_some_and(|name| name.starts_with('/'))
+}
+
+#[derive(Clone)]
+pub(super) enum VideoFile {
+    Staged(Arc<StagedVideo>),
+    Saved(PathBuf),
+}
+
+impl VideoFile {
+    fn stage(path: &Path, extension: &str) -> io::Result<Self> {
+        let location = std::env::temp_dir().join(format!("board-{}.{extension}", Uuid::new_v4()));
+        let mut source = File::open(path)?;
+        let mut target = File::create_new(&location)?;
+        let staged = Arc::new(StagedVideo(location));
+        let copied = io::copy(&mut source, &mut target);
+        drop(target);
+        copied?;
+        Ok(Self::Staged(staged))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Staged(staged) => &staged.0,
+            Self::Saved(path) => path,
+        }
+    }
+}
+
+pub(super) struct StagedVideo(PathBuf);
+
+impl Drop for StagedVideo {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(in crate::canvas) struct VideoClip {
+    file: Mutex<VideoFile>,
+    pub(super) size: UVec2,
+    pub(super) duration: f64,
+    frame_rate: f64,
+    pub(super) has_audio: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::canvas) struct VideoPreview {
+    pub clip: Arc<VideoClip>,
+    pub poster: Arc<Image>,
+}
+
+impl VideoPreview {
+    pub(in crate::canvas) fn import(
+        path: &Path,
+        extension: &str,
+        max_size: u32,
+    ) -> io::Result<Self> {
+        if !fs::metadata(path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected a regular video file",
+            ));
+        }
+        Self::read(VideoFile::stage(path, extension)?, max_size)
+    }
+
+    pub(in crate::canvas) fn restore(path: PathBuf, max_size: u32) -> io::Result<Self> {
+        Self::read(VideoFile::Saved(path), max_size)
+    }
+
+    fn read(file: VideoFile, max_size: u32) -> io::Result<Self> {
+        let information = probe(file.path())?;
+        let longest_edge = information.width.max(information.height);
+        let scale = (f64::from(max_size.min(MAX_VIDEO_EDGE)) / longest_edge).min(1.0);
+        let size = UVec2::new(
+            (information.width * scale).round().max(1.0) as u32,
+            (information.height * scale).round().max(1.0) as u32,
+        );
+        let clip = VideoClip {
+            file: Mutex::new(file),
+            size,
+            duration: information.duration,
+            frame_rate: information.frame_rate,
+            has_audio: information.has_audio,
+        };
+        let file = clip.file();
+        let pixels = checked_output(clip.video_command(file.path(), 0.0, true), "ffmpeg")?;
+        if pixels.len() != size.x as usize * size.y as usize * 4 {
+            return Err(io::Error::other(
+                "FFmpeg could not decode the first video frame",
+            ));
+        }
+        Ok(Self {
+            poster: Arc::new(clip.image(pixels)),
+            clip: Arc::new(clip),
+        })
+    }
+}
+
+impl VideoClip {
+    pub(in crate::canvas) fn copy_to(&self, target: &mut File) -> io::Result<()> {
+        let file = self.file();
+        io::copy(&mut File::open(file.path())?, target)?;
+        Ok(())
+    }
+
+    pub(in crate::canvas) fn mark_saved(&self, path: PathBuf) {
+        *self.file.lock().unwrap() = VideoFile::Saved(path);
+    }
+
+    pub(super) fn file(&self) -> VideoFile {
+        self.file.lock().unwrap().clone()
+    }
+
+    pub(super) fn decode_start(&self, position: f64) -> f64 {
+        // A seek at the end still needs a timestamp before the final frame.
+        position.min((self.duration - 1.0 / self.frame_rate).max(0.0))
+    }
+
+    pub(super) fn image(&self, pixels: Vec<u8>) -> Image {
+        Image::new(
+            Extent3d {
+                width: self.size.x,
+                height: self.size.y,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            pixels,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        )
+    }
+
+    fn video_command(&self, path: &Path, position: f64, still: bool) -> Command {
+        let mut command = ffmpeg_input(path, position);
+        let mut filter = format!(
+            "scale={}:{}:flags=bilinear,setsar=1",
+            self.size.x, self.size.y
+        );
+        if still {
+            command.args(["-frames:v", "1"]);
+        } else {
+            filter.push_str(&format!(
+                ",fps=fps={}:start_time=0:eof_action=pass",
+                self.frame_rate
+            ));
+        }
+        command.args([
+            "-map", "0:V:0", "-vf", &filter, "-threads", "1", "-pix_fmt", "rgba", "-f", "rawvideo",
+            "pipe:1",
+        ]);
+        command
+    }
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    streams: Vec<Stream>,
+    format: Container,
+}
+
+#[derive(Deserialize)]
+struct Stream {
+    codec_type: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    sample_aspect_ratio: Option<String>,
+    avg_frame_rate: Option<String>,
+    duration: Option<String>,
+    disposition: Disposition,
+    #[serde(default)]
+    side_data_list: Vec<SideData>,
+}
+
+#[derive(Deserialize)]
+struct SideData {
+    rotation: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct Disposition {
+    attached_pic: u32,
+}
+
+#[derive(Deserialize)]
+struct Container {
+    duration: Option<String>,
+}
+
+struct VideoInformation {
+    width: f64,
+    height: f64,
+    duration: f64,
+    frame_rate: f64,
+    has_audio: bool,
+}
+
+fn probe(path: &Path) -> io::Result<VideoInformation> {
+    let mut command = Command::new("ffprobe");
+    command
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            VIDEO_CONTAINERS,
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(path);
+    let result: Probe = serde_json::from_slice(&checked_output(command, "ffprobe")?)?;
+    let video = result
+        .streams
+        .iter()
+        .find(|stream| stream.codec_type == "video" && stream.disposition.attached_pic == 0)
+        .ok_or_else(|| io::Error::other("No video stream found"))?;
+    let dimensions = video
+        .width
+        .zip(video.height)
+        .filter(|&(width, height)| width != 0 && height != 0)
+        .ok_or_else(|| io::Error::other("Invalid video dimensions"))?;
+    let pixel_aspect = ratio(video.sample_aspect_ratio.as_deref(), ':').unwrap_or(1.0);
+    let (mut width, mut height) = (
+        f64::from(dimensions.0) * pixel_aspect,
+        f64::from(dimensions.1),
+    );
+    let rotation = video
+        .side_data_list
+        .iter()
+        .find_map(|side_data| side_data.rotation)
+        .unwrap_or_default()
+        .to_radians();
+    (width, height) = (
+        width * rotation.cos().abs() + height * rotation.sin().abs(),
+        width * rotation.sin().abs() + height * rotation.cos().abs(),
+    );
+    let duration = [&video.duration, &result.format.duration]
+        .into_iter()
+        .filter_map(|duration| duration.as_ref()?.parse::<f64>().ok())
+        .find(|duration| {
+            duration.is_finite()
+                && *duration > 0.0
+                && Duration::try_from_secs_f64(*duration).is_ok()
+        })
+        .ok_or_else(|| io::Error::other("Video duration is unavailable"))?;
+    Ok(VideoInformation {
+        width,
+        height,
+        duration,
+        frame_rate: ratio(video.avg_frame_rate.as_deref(), '/')
+            .unwrap_or(30.0)
+            .clamp(1.0, 30.0),
+        has_audio: result
+            .streams
+            .iter()
+            .any(|stream| stream.codec_type == "audio"),
+    })
+}
+
+fn ratio(value: Option<&str>, separator: char) -> Option<f64> {
+    let (numerator, denominator) = value?.split_once(separator)?;
+    let value = numerator.parse::<f64>().ok()? / denominator.parse::<f64>().ok()?;
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn checked_output(mut command: Command, name: &str) -> io::Result<Vec<u8>> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| io::Error::new(error.kind(), format!("Could not run {name}: {error}")))?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output.stdout)
+}
+
+pub(super) fn ffmpeg_input(path: &Path, position: f64) -> Command {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            VIDEO_CONTAINERS,
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
+            "-ss",
+            &format!("{position:.6}"),
+            "-i",
+        ])
+        .arg(path);
+    command
+}
+
+pub(super) struct MediaProcess {
+    child: Child,
+    // Keep an imported file alive even when its saved copy takes over.
+    _file: VideoFile,
+}
+
+impl MediaProcess {
+    pub(super) fn spawn(mut command: Command, file: VideoFile) -> io::Result<(Self, ChildStdout)> {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("FFmpeg stdout is piped");
+        Ok((Self { child, _file: file }, stdout))
+    }
+}
+
+impl Drop for MediaProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub(super) struct VideoFrame {
+    pub pixels: Vec<u8>,
+    pub position: f64,
+}
+
+#[derive(Default)]
+pub(super) struct FrameUpdate {
+    pub frame: Option<VideoFrame>,
+    pub completion: Option<DecodeEnd>,
+}
+
+pub(super) enum DecodeEnd {
+    Finished,
+    NoFrames,
+}
+
+pub(super) struct FrameDecoder {
+    _process: MediaProcess,
+    thread: Thread,
+    canceled: Arc<AtomicBool>,
+    update: Arc<Mutex<FrameUpdate>>,
+}
+
+impl FrameDecoder {
+    pub(super) fn start(
+        clip: &VideoClip,
+        position: f64,
+        playing: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        let start = clip.decode_start(position);
+        let file = clip.file();
+        let command = clip.video_command(file.path(), start, !playing);
+        let (process, mut reader) = MediaProcess::spawn(command, file)?;
+        let size = clip.size;
+        let duration = clip.duration;
+        let frame_rate = clip.frame_rate;
+        let update = Arc::new(Mutex::new(FrameUpdate::default()));
+        let posted = Arc::clone(&update);
+        let canceled = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&canceled);
+        let thread = thread::Builder::new()
+            .name("board-video-frames".into())
+            .spawn(move || {
+                let mut started = None;
+                for index in 0u64.. {
+                    let mut pixels = vec![0; size.x as usize * size.y as usize * 4];
+                    if reader.read_exact(&mut pixels).is_err() {
+                        if playing && let Some(started) = started {
+                            wait_until(
+                                started,
+                                (duration - start).min(index as f64 / frame_rate),
+                                &stopping,
+                            );
+                        }
+                        break;
+                    }
+                    let elapsed = index as f64 / frame_rate;
+                    if start + elapsed >= duration && index > 0 {
+                        break;
+                    }
+                    let start_time = *started.get_or_insert_with(Instant::now);
+                    wait_until(start_time, elapsed, &stopping);
+                    if stopping.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let position = if playing { start + elapsed } else { position };
+                    posted.lock().unwrap().frame = Some(VideoFrame { pixels, position });
+                    wake();
+                }
+                if !stopping.load(Ordering::Relaxed) {
+                    posted.lock().unwrap().completion = Some(if started.is_some() {
+                        DecodeEnd::Finished
+                    } else {
+                        DecodeEnd::NoFrames
+                    });
+                    wake();
+                }
+            })?;
+        Ok(Self {
+            _process: process,
+            thread: thread.thread().clone(),
+            canceled,
+            update,
+        })
+    }
+
+    pub(super) fn take_update(&self) -> FrameUpdate {
+        std::mem::take(&mut *self.update.lock().unwrap())
+    }
+}
+
+impl Drop for FrameDecoder {
+    fn drop(&mut self) {
+        self.canceled.store(true, Ordering::Relaxed);
+        self.thread.unpark();
+    }
+}
+
+fn wait_until(start: Instant, elapsed: f64, stopping: &AtomicBool) {
+    let elapsed = Duration::from_secs_f64(elapsed);
+    while !stopping.load(Ordering::Relaxed) {
+        let remaining = elapsed.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::park_timeout(remaining);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::canvas) fn write_test_video(path: &Path) -> bool {
+    for binary in ["ffmpeg", "ffprobe"] {
+        if Command::new(binary)
+            .arg("-version")
+            .output()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return false;
+        }
+    }
+    let mut command = Command::new("ffmpeg");
+    command
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=96x54:r=10:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=96x54:r=10:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "2:a",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-f",
+            "mp4",
+        ])
+        .arg(path);
+    checked_output(command, "ffmpeg").unwrap();
+    true
+}
