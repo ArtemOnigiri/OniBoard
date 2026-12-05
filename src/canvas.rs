@@ -2,6 +2,7 @@
 pub(crate) mod benchmark;
 mod board_images;
 mod clipboard;
+mod drawing;
 mod history;
 mod image_debug;
 mod image_editing;
@@ -30,6 +31,7 @@ use bevy::{
 use uuid::Uuid;
 
 use board_images::BoardImages;
+use drawing::Brush;
 use image_editing::{ImageSelection, SnapGuideMaterial};
 pub(crate) use model::ModelSourcePlugin;
 use model::{ModelAction, model_viewport_at};
@@ -68,6 +70,7 @@ impl Plugin for CanvasPlugin {
             video::VideoPlugin,
             model::ModelPlugin,
             shader::ShaderItemPlugin,
+            drawing::DrawingPlugin,
         ))
         .insert_resource(ClearColor(BACKGROUND))
         .add_systems(Startup, setup_canvas)
@@ -132,6 +135,7 @@ fn navigate_canvas(
     mut model_action: MessageWriter<ModelAction>,
     focus: Option<Res<InputFocus>>,
     mut editors: Query<(&ShaderEditor, &mut EditableText)>,
+    brush: Option<Res<Brush>>,
     mut gesture: Local<GestureTarget>,
 ) {
     let (window_entity, window) = *window;
@@ -148,8 +152,12 @@ fn navigate_canvas(
     // AppKit scroll deltas move the content in screen coordinates. The camera moves against
     // that displacement, and the window's Y axis points down while the world's points up.
     let cursor_offset = cursor_offset(window);
+    let brush_takes_wheel = brush.is_some_and(|brush| brush.takes_wheel());
 
     for event in events.read() {
+        if brush_takes_wheel && matches!(event, WindowEvent::MouseWheel(_)) {
+            continue;
+        }
         let is_gesture = match event {
             WindowEvent::MouseWheel(scroll) => scroll.window == window_entity,
             WindowEvent::PinchGesture(_) => window.focused,

@@ -14,6 +14,7 @@ pub(super) use preview::PreviewLoader;
 
 use super::{
     CanvasCamera,
+    drawing::{Stroke, StrokeItem},
     image_editing::{EditImages, ImageSelection},
     images::{
         BoardImage, GifAnimation, IMAGE_CACHE_KEEP_ALIVE, ImageThumbnail, PendingImage,
@@ -64,20 +65,21 @@ pub(super) struct ImageSnapshot {
 pub(super) enum ImageContent {
     Media(Arc<ImageAsset>),
     Shader(Arc<str>),
+    Drawing(Arc<Stroke>),
 }
 
 impl ImageSnapshot {
     pub(super) fn media(&self) -> Option<&Arc<ImageAsset>> {
         match &self.content {
             ImageContent::Media(asset) => Some(asset),
-            ImageContent::Shader(_) => None,
+            ImageContent::Shader(_) | ImageContent::Drawing(_) => None,
         }
     }
 
     pub(super) fn shader(&self) -> Option<&Arc<str>> {
         match &self.content {
             ImageContent::Shader(source) => Some(source),
-            ImageContent::Media(_) => None,
+            ImageContent::Media(_) | ImageContent::Drawing(_) => None,
         }
     }
 
@@ -153,8 +155,17 @@ impl BoardImages {
     }
 
     pub(super) fn at(&self, point: Vec2) -> Option<&ImageSnapshot> {
-        self.query(Bounds::centered(point, Vec2::ZERO))
+        self.at_within(point, 0.0)
+    }
+
+    /// The top item under `point`. Strokes count only where their ink comes within `slop`.
+    pub(super) fn at_within(&self, point: Vec2, slop: f32) -> Option<&ImageSnapshot> {
+        self.query(Bounds::centered(point, Vec2::splat(slop * 2.0)))
             .into_iter()
+            .filter(|item| match &item.content {
+                ImageContent::Drawing(stroke) => stroke.hits(item.geometry, point, slop),
+                _ => slop == 0.0 || item.geometry.rect().contains(point),
+            })
             .max_by(|left, right| left.compare_depth(right))
     }
 
@@ -399,6 +410,7 @@ fn sync_visible_images(
     (mut view, mut textures): (ResMut<BoardView>, ResMut<Assets<Image>>),
     mut sprites: Query<(Entity, &BoardImage, &mut Transform, &mut Sprite), Without<CanvasCamera>>,
     shaders: Query<(Entity, &ShaderItem)>,
+    strokes: Query<(Entity, &StrokeItem)>,
     loader: Option<Res<PreviewLoader>>,
     selection: Option<Res<ImageSelection>>,
     animations: Option<Res<ModelAnimations>>,
@@ -464,8 +476,12 @@ fn sync_visible_images(
         visible
     });
     let mut entering: HashSet<_> = visible.iter().map(|image| image.id).collect();
-    for (entity, shader) in &shaders {
-        if !entering.remove(&shader.id) {
+    let items = shaders
+        .iter()
+        .map(|(entity, shader)| (entity, shader.id))
+        .chain(strokes.iter().map(|(entity, stroke)| (entity, stroke.id)));
+    for (entity, id) in items {
+        if !entering.remove(&id) {
             commands.entity(entity).despawn();
         }
     }
@@ -528,9 +544,16 @@ fn sync_visible_images(
         .collect();
     entering.sort_unstable_by(|left, right| left.compare_depth(right));
     for image in entering {
-        let Some(asset) = image.media() else {
-            commands.spawn(ShaderItem { id: image.id });
-            continue;
+        let asset = match &image.content {
+            ImageContent::Media(asset) => asset,
+            ImageContent::Shader(_) => {
+                commands.spawn(ShaderItem { id: image.id });
+                continue;
+            }
+            ImageContent::Drawing(_) => {
+                commands.spawn(StrokeItem { id: image.id });
+                continue;
+            }
         };
         let ImageGeometry { translation, size } = image.geometry;
         let mut object = BoardImage {

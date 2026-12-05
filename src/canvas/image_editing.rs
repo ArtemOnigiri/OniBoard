@@ -16,6 +16,7 @@ use super::{
     board_images::{BoardImages, ImageGeometry, ImageLayers, ImageSnapshot},
     clipboard::BoardClipboard,
     cursor_offset,
+    drawing::{Brush, HIT_SLOP},
     history::{GeometryChange, HistoryStep, ImageEdit, ImageHistory},
     images::PasteImage,
     model::{ModelAction, ModelAnimations, animation_row_at, model_viewport_at},
@@ -397,11 +398,12 @@ fn edit_images(
     mut paste_image: MessageWriter<PasteImage>,
     mut video_action: MessageWriter<VideoAction>,
     mut model_action: MessageWriter<ModelAction>,
-    (focus, editors, mut shader_mouse, mut shader_history): (
+    (focus, editors, mut shader_mouse, mut shader_history, brush): (
         Option<Res<InputFocus>>,
         Query<(), With<ShaderEditor>>,
         MessageWriter<ShaderMouse>,
         MessageWriter<ShaderHistoryStep>,
+        Option<Res<Brush>>,
     ),
     mut shader_playback: MessageWriter<ShaderPlayback>,
     animations: Res<ModelAnimations>,
@@ -429,6 +431,8 @@ fn edit_images(
     let shader_editor = focus
         .and_then(|focus| focus.get())
         .filter(|&entity| editors.contains(entity));
+    // The brush takes the left button while it is on.
+    let drawing = brush.is_some_and(|brush| brush.is_active());
 
     for event in events.read() {
         match event {
@@ -475,7 +479,9 @@ fn edit_images(
             {
                 match event.state {
                     ButtonState::Pressed => {
-                        if focused && let Some(position) = pointer.filter(|p| viewport.contains(*p))
+                        if focused
+                            && !drawing
+                            && let Some(position) = pointer.filter(|p| viewport.contains(*p))
                         {
                             finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
                             let point = to_world(position);
@@ -709,7 +715,8 @@ fn edit_images(
             cursor_at(&images, &selection, point, scale)
         }
     });
-    if cursor_icon != Some(icon) {
+    // The brush shows its own cursor.
+    if !drawing && cursor_icon != Some(icon) {
         commands
             .entity(window_entity)
             .insert(CursorIcon::from(icon));
@@ -910,7 +917,7 @@ fn begin_drag(images: &BoardImages, selection: &mut ImageSelection, point: Vec2,
             offset: corner_position(bounds, corner) - point,
             min_scale: (MIN_SELECTION_LONG_EDGE * scale / bounds.size().max_element()).min(1.0),
         }
-    } else if let Some(image) = images.at(point) {
+    } else if let Some(image) = images.at_within(point, HIT_SLOP * scale) {
         if !selection.images.contains(&image.id) {
             selection.images.clear();
             selection.images.push(image.id);

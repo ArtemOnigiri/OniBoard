@@ -69,6 +69,22 @@ impl BoardDocument {
                     model_name(asset)?;
                 }
                 ItemContent::Shader { .. } => {}
+                ItemContent::Stroke {
+                    thickness,
+                    quantum,
+                    points,
+                    ..
+                } => {
+                    if !thickness.is_finite()
+                        || *thickness <= 0.0
+                        || !quantum.is_finite()
+                        || *quantum <= 0.0
+                        || points.is_empty()
+                        || !points.len().is_multiple_of(2)
+                    {
+                        return Err(invalid(format!("invalid stroke {}", item.id)).into());
+                    }
+                }
             }
         }
         Ok(())
@@ -105,6 +121,68 @@ pub(super) enum ItemContent {
     Shader {
         source: String,
     },
+    /// A brush stroke: its simplified centre line as delta-encoded coordinate pairs in steps of
+    /// `quantum` board units, drawn `thickness` thick before the item's own scaling.
+    Stroke {
+        #[serde(with = "hex_color")]
+        color: [u8; 4],
+        thickness: f32,
+        quantum: f32,
+        #[serde(with = "number_list")]
+        points: Vec<i32>,
+    },
+}
+
+/// Colours as `#rrggbbaa`.
+mod hex_color {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        color: &[u8; 4],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let [red, green, blue, alpha] = color;
+        serializer.serialize_str(&format!("#{red:02x}{green:02x}{blue:02x}{alpha:02x}"))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[u8; 4], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let digits = text
+            .strip_prefix('#')
+            .filter(|digits| digits.len() == 8 && digits.is_ascii())
+            .ok_or_else(|| D::Error::custom(format!("invalid colour {text:?}")))?;
+        let mut color = [0; 4];
+        for (channel, value) in color.iter_mut().enumerate() {
+            *value = u8::from_str_radix(&digits[channel * 2..channel * 2 + 2], 16)
+                .map_err(D::Error::custom)?;
+        }
+        Ok(color)
+    }
+}
+
+/// Long lists of integers as one line of space-separated numbers, so that a pretty-printed
+/// board does not spend a line on each.
+mod number_list {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(
+        numbers: &[i32],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let text: Vec<_> = numbers.iter().map(i32::to_string).collect();
+        serializer.serialize_str(&text.join(" "))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<i32>, D::Error> {
+        String::deserialize(deserializer)?
+            .split_ascii_whitespace()
+            .map(|number| number.parse().map_err(D::Error::custom))
+            .collect()
+    }
 }
 
 pub(super) struct BoardDirectory {

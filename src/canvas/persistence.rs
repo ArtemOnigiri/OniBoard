@@ -17,6 +17,7 @@ use super::{
         BoardImages, ImageAsset, ImageContent, ImageGeometry, ImageLayers, ImageSnapshot,
         PreviewLoader, SyncVisibleImages,
     },
+    drawing::Stroke,
     image_editing::ImageSelection,
     images::{ImagePixels, PendingImage},
     model::is_model,
@@ -220,6 +221,18 @@ fn load_board(
     for item in &document.items {
         let content = match &item.content {
             ItemContent::Shader { source } => ImageContent::Shader(Arc::from(source.as_str())),
+            ItemContent::Stroke {
+                color,
+                thickness,
+                quantum,
+                points,
+            } => match Stroke::decode(*color, *thickness, *quantum, points) {
+                Some(stroke) => ImageContent::Drawing(Arc::new(stroke)),
+                None => {
+                    warn!("Skipping invalid stroke {}", item.id);
+                    continue;
+                }
+            },
             ItemContent::Image { asset }
             | ItemContent::Video { asset, .. }
             | ItemContent::Model { asset, .. } => {
@@ -379,6 +392,12 @@ fn board_snapshot(board: &BoardImages) -> BoardSnapshot {
             content: match &object.content {
                 ImageContent::Shader(source) => ItemContent::Shader {
                     source: source.to_string(),
+                },
+                ImageContent::Drawing(stroke) => ItemContent::Stroke {
+                    color: stroke.color(),
+                    thickness: stroke.width(),
+                    quantum: stroke.quantum(),
+                    points: stroke.encode(),
                 },
                 ImageContent::Media(asset) if is_video(&asset.path) => ItemContent::Video {
                     asset: asset.path.clone(),
@@ -637,6 +656,47 @@ mod tests {
         let item = board_image(&reopened, id);
         assert_eq!(item.geometry, geometry);
         assert_eq!(item.shader().unwrap().as_ref(), edited);
+    }
+
+    #[test]
+    fn strokes_and_their_resizing_survive_a_reopen() {
+        let directory = TestDirectory::new();
+        let (mut app, window) = test_app(&directory.0);
+        let path: Vec<_> = (0..40)
+            .map(|step| Vec2::from_angle(step as f32 * 0.15) * 30.0 + Vec2::new(-7.25, 3.5))
+            .collect();
+        let (stroke, center) = Stroke::from_path(&path, 5.0, [10, 20, 30, 255], 0.5).unwrap();
+        let geometry = ImageGeometry {
+            translation: center.extend(0.0),
+            size: stroke.size() * Vec2::new(2.0, 0.5),
+        };
+        let stroke = Arc::new(stroke);
+        let id = Uuid::new_v4();
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .insert(ImageSnapshot {
+                id,
+                content: ImageContent::Drawing(Arc::clone(&stroke)),
+                geometry,
+                playback: default(),
+                orbit: default(),
+            });
+        flush(&mut app, window);
+        drop(app);
+        let manifest = std::fs::read_to_string(directory.0.join("board.json")).unwrap();
+        assert!(manifest.contains(r##""color": "#0a141eff""##));
+        assert!(manifest.contains(r##""points": "0 0 "##));
+
+        let (reopened, _) = test_app(&directory.0);
+        let item = board_image(&reopened, id);
+        assert_eq!(item.geometry, geometry);
+        let ImageContent::Drawing(loaded) = &item.content else {
+            panic!("expected a stroke");
+        };
+        assert_eq!(loaded.color(), [10, 20, 30, 255]);
+        assert_eq!(loaded.width(), 5.0);
+        assert_eq!(loaded.size(), stroke.size());
+        assert_eq!(loaded.encode(), stroke.encode());
     }
 
     fn set_image_x(app: &mut App, id: Uuid, x: f32) {
