@@ -19,7 +19,7 @@ use super::{
         BoardImage, GifAnimation, IMAGE_CACHE_KEEP_ALIVE, ImageThumbnail, PendingImage,
         PlaceImages, PreviewPixels,
     },
-    model::{ModelFile, ModelOrbit, ModelView, is_model},
+    model::{ModelAnimations, ModelFile, ModelOrbit, ModelView, is_model, list_bounds},
     navigate_canvas,
     quad_tree::{Bounds, QuadTree},
     video::{VideoClip, VideoPlayback, VideoPlayer, control_reach, controls_bounds, is_video},
@@ -76,7 +76,7 @@ pub(super) struct BoardImages {
     revision: u64,
     playback_revision: u64,
     video_count: usize,
-    model_count: usize,
+    models: HashSet<Uuid>,
 }
 
 impl BoardImages {
@@ -127,7 +127,11 @@ impl BoardImages {
     }
 
     pub(super) fn has_models(&self) -> bool {
-        self.model_count > 0
+        !self.models.is_empty()
+    }
+
+    pub(super) fn models(&self) -> impl Iterator<Item = &ImageSnapshot> {
+        self.models.iter().map(|id| &self.images[id])
     }
 
     pub(super) fn insert(&mut self, image: ImageSnapshot) {
@@ -136,12 +140,16 @@ impl BoardImages {
         }
         let id = image.id;
         let bounds = image.geometry.bounds();
+        let model = is_model(&image.asset.path);
         self.video_count += usize::from(is_video(&image.asset.path));
-        self.model_count += usize::from(is_model(&image.asset.path));
         if let Some(previous) = self.images.insert(id, image) {
             self.index.remove(id, previous.geometry.bounds());
             self.video_count -= usize::from(is_video(&previous.asset.path));
-            self.model_count -= usize::from(is_model(&previous.asset.path));
+        }
+        if model {
+            self.models.insert(id);
+        } else {
+            self.models.remove(&id);
         }
         self.index.insert(id, bounds);
         self.revision += 1;
@@ -151,7 +159,7 @@ impl BoardImages {
         let image = self.images.remove(&id)?;
         self.index.remove(id, image.geometry.bounds());
         self.video_count -= usize::from(is_video(&image.asset.path));
-        self.model_count -= usize::from(is_model(&image.asset.path));
+        self.models.remove(&id);
         self.revision += 1;
         Some(image)
     }
@@ -231,7 +239,8 @@ impl Plugin for BoardImagesPlugin {
 #[derive(Default, Resource)]
 struct BoardView {
     viewport: Option<Bounds>,
-    control_view: Option<(f32, Option<Uuid>)>,
+    /// The zoom, the open volume popup and the animation lists that place controls below items.
+    control_view: Option<(f32, Option<Uuid>, u64)>,
     revision: u64,
     previews: HashMap<String, CachedPreview>,
     next_expiry: Option<Instant>,
@@ -349,6 +358,7 @@ fn sync_visible_images(
     mut sprites: Query<(Entity, &BoardImage, &mut Transform, &mut Sprite), Without<CanvasCamera>>,
     loader: Option<Res<PreviewLoader>>,
     selection: Option<Res<ImageSelection>>,
+    animations: Option<Res<ModelAnimations>>,
 ) {
     let (camera, Projection::Orthographic(projection)) = *camera else {
         return;
@@ -357,9 +367,18 @@ fn sync_visible_images(
     let viewport = (window.visible && size.min_element() > 0.0 && size.is_finite())
         .then(|| Bounds::centered(camera.translation.truncate(), size));
     let open_volume = selection.and_then(|selection| selection.volume_popup());
+    let animations = animations
+        .as_deref()
+        .filter(|animations| board.has_models() && !animations.is_empty());
     let control_view = viewport
-        .filter(|_| board.has_videos())
-        .map(|_| (projection.scale, open_volume));
+        .filter(|_| board.has_videos() || animations.is_some())
+        .map(|_| {
+            (
+                projection.scale,
+                open_volume,
+                animations.map_or(0, ModelAnimations::revision),
+            )
+        });
     let board_changed = view.revision != board.revision();
     if !board_changed && view.viewport == viewport && view.control_view == control_view {
         return;
@@ -367,14 +386,18 @@ fn sync_visible_images(
 
     let visible = viewport.map_or_else(Vec::new, |area| {
         let scale = projection.scale;
-        let reach = if board.has_videos() {
+        let video_reach = if board.has_videos() {
             control_reach(scale, open_volume.is_some())
         } else {
             0.0
         };
-        let below = if open_volume.is_some() { reach } else { 0.0 };
+        let below = if open_volume.is_some() {
+            video_reach
+        } else {
+            0.0
+        };
         let bottom = camera.translation.y - size.y * 0.5;
-        let mut visible = board.query(area.extend_y(below, reach));
+        let mut visible = board.query(area.extend_y(below, video_reach));
         visible.retain(|image| {
             area.overlaps(image.geometry.bounds())
                 || is_video(&image.asset.path)
@@ -385,6 +408,14 @@ fn sync_visible_images(
                         open_volume == Some(image.id),
                     ))
         });
+        // Lists beside models grow with them, so models are few enough to check one by one.
+        if let Some(animations) = animations {
+            visible.extend(board.models().filter(|model| {
+                !area.overlaps(model.geometry.bounds())
+                    && list_bounds(animations, &model.asset.path, model.geometry.rect())
+                        .is_some_and(|list| area.overlaps(list))
+            }));
+        }
         visible
     });
     let mut entering: HashSet<_> = visible.iter().map(|image| image.id).collect();

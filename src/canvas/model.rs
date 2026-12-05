@@ -1,3 +1,4 @@
+mod animation;
 mod source;
 
 use std::{
@@ -28,7 +29,12 @@ use super::{
     board_images::{BoardImages, SyncVisibleImages},
     images::BoardImage,
 };
+use animation::{
+    AnimationList, RigAnimations, control_animations, prepare_animations, sync_animation_lists,
+};
 use source::{MODEL_SOURCE, ModelSources};
+
+pub(super) use animation::{ModelAnimations, animation_row_at, list_bounds};
 
 pub(crate) use source::ModelSourcePlugin;
 pub(super) use source::{MODELS, ModelFile, is_model, model_extension, read_model};
@@ -65,11 +71,19 @@ impl Plugin for ModelPlugin {
         }
         app.insert_resource(compiling)
             .init_resource::<ModelLayers>()
+            .init_resource::<ModelAnimations>()
             .add_observer(mark_stage_spawned)
             .add_observer(release_model_view)
             .add_systems(
                 Update,
-                (start_model_views, frame_models, sync_model_views)
+                (
+                    start_model_views,
+                    frame_models,
+                    prepare_animations,
+                    control_animations,
+                    sync_model_views,
+                    sync_animation_lists,
+                )
                     .chain()
                     .after(SyncVisibleImages),
             );
@@ -93,6 +107,8 @@ pub(super) enum ModelAction {
     /// Moves the model with the fingers, in logical pixels with Y pointing down.
     Pan(Uuid, Vec2),
     Zoom(Uuid, f32),
+    /// Starts the animation with this index in the model's list, or stops it if it plays.
+    ToggleAnimation(Uuid, usize),
 }
 
 /// The camera around a model, saved with the board.
@@ -169,6 +185,7 @@ pub(super) struct ModelView {
     file: Arc<ModelFile>,
     orbit: ModelOrbit,
     rig: Option<ModelRig>,
+    list: Option<AnimationList>,
 }
 
 impl ModelView {
@@ -177,6 +194,7 @@ impl ModelView {
             file,
             orbit: ModelOrbit::default(),
             rig: None,
+            list: None,
         }
     }
 }
@@ -191,6 +209,8 @@ struct ModelRig {
     target_size: UVec2,
     gltf: Handle<Gltf>,
     scene: SceneState,
+    /// Set once the scene is ready.
+    animation: Option<RigAnimations>,
     /// The camera renders until this moment and then leaves its last image in the target.
     render_until: Instant,
 }
@@ -262,10 +282,10 @@ fn start_model_views(
         let gltf = asset_server
             .load_builder()
             .with_settings(|settings: &mut GltfLoaderSettings| {
-                // The board places its own camera and light, and shows a still pose.
+                // The board places its own camera and light. Animations play from the list
+                // under the model.
                 settings.load_cameras = false;
                 settings.load_lights = false;
-                settings.load_animations = false;
             })
             .load(format!("{MODEL_SOURCE}://{}", object.asset));
 
@@ -332,6 +352,7 @@ fn start_model_views(
             target_size,
             gltf,
             scene: SceneState::Loading,
+            animation: None,
             render_until: Instant::now() + SETTLE_TIME,
         });
     }
@@ -436,6 +457,7 @@ fn sync_model_views(
     mut actions: MessageReader<ModelAction>,
     mut redraw: MessageWriter<RequestRedraw>,
     compiling: Res<PipelinesCompiling>,
+    animations: Res<ModelAnimations>,
     mut board: ResMut<BoardImages>,
     mut textures: ResMut<Assets<Image>>,
     mut views: Query<(&BoardImage, &Transform, &Sprite, &mut ModelView)>,
@@ -521,8 +543,9 @@ fn sync_model_views(
             continue;
         };
         // A still model keeps its last image, so the camera renders only after a change.
-        let mut changed =
-            compiling || matches!(rig.scene, SceneState::Loading | SceneState::Spawning);
+        let mut changed = compiling
+            || matches!(rig.scene, SceneState::Loading | SceneState::Spawning)
+            || rig.animation.is_some() && animations.is_animating(object.id);
 
         if let Ok((viewport_transform, mut viewport_sprite)) = viewports.get_mut(rig.viewport) {
             let depth = transform.translation.z;

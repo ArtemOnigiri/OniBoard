@@ -21,7 +21,9 @@ use audio::VideoAudio;
 use controls::{CONTROL_COUNT, sync_video_controls};
 use decoder::{DecodeEnd, FrameDecoder, MediaProcess};
 
-pub(super) use controls::{VideoControl, control_at, control_reach, controls_bounds};
+pub(super) use controls::{
+    VideoControl, control_at, control_icon, control_reach, controls_bounds, play_distance,
+};
 #[cfg(test)]
 pub(super) use decoder::write_test_video;
 pub(super) use decoder::{VIDEOS, VideoClip, VideoPreview, is_video, video_extension};

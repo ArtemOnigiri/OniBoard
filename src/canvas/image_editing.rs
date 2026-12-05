@@ -1,9 +1,13 @@
 use bevy::{
     input::{ButtonState, keyboard::KeyboardInput},
     prelude::*,
+    render::render_resource::{AsBindGroup, ShaderType},
+    shader::ShaderRef,
+    sprite_render::{AlphaMode2d, Material2d},
     window::{CursorIcon, PrimaryWindow, SystemCursorIcon, WindowEvent},
 };
 
+use bevy::platform::collections::HashSet;
 use uuid::Uuid;
 
 use super::{
@@ -13,13 +17,17 @@ use super::{
     cursor_offset,
     history::{GeometryChange, HistoryStep, ImageEdit, ImageHistory},
     images::PasteImage,
-    model::{ModelAction, model_viewport_at},
+    model::{ModelAction, ModelAnimations, animation_row_at, model_viewport_at},
     navigate_canvas,
     quad_tree::Bounds,
     rectangle_outline::RectangleOutline,
     screen_offset,
     video::{VideoAction, VideoControl, control_at, is_video},
 };
+
+mod snapping;
+
+use snapping::{SnapGuide, Snapping, snap_move, snap_resize};
 
 const CORNERS: [Vec2; 4] = [
     Vec2::new(-1.0, 1.0),
@@ -32,10 +40,18 @@ const HANDLE_HIT_RADIUS: f32 = 8.0;
 const HANDLE_OUTLINE: f32 = 1.25;
 const HANDLE_DEPTH: f32 = 200.0;
 const SELECTION_OUTLINE_DEPTH: f32 = HANDLE_DEPTH - 1.0;
+const SNAP_GUIDE_DEPTH: f32 = SELECTION_OUTLINE_DEPTH + 0.5;
 const MARQUEE_OUTLINE_DEPTH: f32 = SELECTION_OUTLINE_DEPTH - 1.0;
 const MEMBER_OUTLINE_DEPTH: f32 = MARQUEE_OUTLINE_DEPTH - 0.5;
 const SELECTION_OUTLINE_THICKNESS: f32 = 2.0;
 const SELECTION_BLUE: Color = Color::srgb_u8(72, 148, 255);
+const SNAP_GUIDE_COLOR: Color = Color::srgb_u8(255, 64, 129);
+const SNAP_GUIDE_THICKNESS: f32 = 1.0;
+/// Dash and gap lengths of the guides in logical pixels.
+const SNAP_GUIDE_DASH: f32 = 4.0;
+const SNAP_GUIDE_GAP: f32 = 3.0;
+/// How close, in logical pixels, an edge or a centre has to come to a neighbour's to snap.
+const SNAP_TOLERANCE: f32 = 6.0;
 const MARQUEE_FILL_OPACITY: f32 = 0.18;
 const MIN_SELECTION_LONG_EDGE: f32 = 16.0;
 const PASTE_OFFSET: Vec2 = Vec2::new(24.0, -24.0);
@@ -48,12 +64,15 @@ pub(super) struct EditImages;
 
 impl Plugin for ImageEditingPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ImageSelection>()
+        // The canvas registers the material for rendering; this keeps headless apps working.
+        app.init_resource::<Assets<SnapGuideMaterial>>()
+            .init_resource::<ImageSelection>()
             .init_resource::<ImageHistory>()
             .init_resource::<BoardClipboard<Vec<ImageSnapshot>>>()
             .add_message::<PasteImage>()
             .add_message::<VideoAction>()
             .add_message::<ModelAction>()
+            .init_resource::<ModelAnimations>()
             .add_systems(Startup, spawn_selection_overlay)
             .add_systems(
                 Update,
@@ -61,6 +80,7 @@ impl Plugin for ImageEditingPlugin {
                     edit_images.in_set(EditImages),
                     sync_selection_overlay,
                     sync_member_outlines,
+                    sync_snap_guides,
                 )
                     .chain()
                     .after(navigate_canvas),
@@ -149,6 +169,13 @@ impl ImageSelection {
             .reduce(|bounds, image| bounds.union(image))
     }
 
+    fn snap_guides(&self) -> &[SnapGuide] {
+        match &self.drag {
+            Some(Drag::Transform(drag)) => &drag.guides,
+            _ => &[],
+        }
+    }
+
     fn marquee_bounds(&self) -> Option<Rect> {
         match self.drag {
             Some(Drag::Marquee { start, end }) if start != end => {
@@ -168,10 +195,55 @@ struct ImageSelectionOutline;
 #[derive(Component)]
 struct SelectionMemberOutline;
 
+/// A dashed line that runs along `axis` on the board.
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub(super) struct SnapGuideMaterial {
+    #[uniform(0)]
+    style: SnapGuideStyle,
+}
+
+#[derive(Clone, ShaderType)]
+struct SnapGuideStyle {
+    color: LinearRgba,
+    axis: Vec2,
+    world_units_per_point: f32,
+    dash: f32,
+    gap: f32,
+}
+
+impl SnapGuideMaterial {
+    fn new(axis: Vec2) -> Self {
+        Self {
+            style: SnapGuideStyle {
+                color: SNAP_GUIDE_COLOR.to_linear(),
+                axis,
+                world_units_per_point: 1.0,
+                dash: SNAP_GUIDE_DASH,
+                gap: SNAP_GUIDE_GAP,
+            },
+        }
+    }
+}
+
+impl Material2d for SnapGuideMaterial {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://board/snap_guide.wesl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode2d {
+        AlphaMode2d::Blend
+    }
+}
+
+#[derive(Component)]
+struct SnapGuideLine;
+
 #[derive(Resource)]
 struct SelectionOutlineAssets {
     rectangle: Handle<Mesh>,
     blue: Handle<ColorMaterial>,
+    /// Guide materials for vertical and horizontal lines.
+    guides: [Handle<SnapGuideMaterial>; 2],
 }
 
 #[derive(Component)]
@@ -181,11 +253,61 @@ struct MarqueeOutline;
 struct MarqueeFill;
 
 enum Drag {
-    Marquee { start: Vec2, end: Vec2 },
+    Marquee {
+        start: Vec2,
+        end: Vec2,
+    },
     Transform(ImageDrag),
     VideoSlider(VideoSlider),
     VideoPlayback(Uuid),
-    ModelOrbit { id: Uuid, pointer: Vec2 },
+    /// A press on a row of a model's animation list.
+    ModelAnimation(Uuid, usize),
+    ModelOrbit {
+        id: Uuid,
+        pointer: Vec2,
+    },
+}
+
+/// A button or slider drawn next to an item.
+#[derive(Clone, Copy, PartialEq)]
+enum BoardControl {
+    Video(Uuid, VideoControl),
+    Animation(Uuid, usize),
+}
+
+impl BoardControl {
+    fn video(self) -> Option<(Uuid, VideoControl)> {
+        match self {
+            Self::Video(id, control) => Some((id, control)),
+            Self::Animation(..) => None,
+        }
+    }
+}
+
+/// Returns the frontmost control under `point`.
+fn board_control_at(
+    images: &BoardImages,
+    animations: &ModelAnimations,
+    point: Vec2,
+    scale: f32,
+    bottom: f32,
+    open_volume: Option<Uuid>,
+) -> Option<BoardControl> {
+    let video = control_at(images, point, scale, bottom, open_volume);
+    let animation = animation_row_at(images, animations, point);
+    match (video, animation) {
+        (Some((video_id, video)), Some((animation_id, index))) => {
+            let depth = |id| images.get(id).map(|image| image.geometry.translation.z);
+            if depth(animation_id) > depth(video_id) {
+                Some(BoardControl::Animation(animation_id, index))
+            } else {
+                Some(BoardControl::Video(video_id, video))
+            }
+        }
+        (Some((id, control)), None) => Some(BoardControl::Video(id, control)),
+        (None, Some((id, control))) => Some(BoardControl::Animation(id, control)),
+        (None, None) => None,
+    }
 }
 
 struct VideoSlider {
@@ -225,6 +347,9 @@ struct ImageDrag {
     kind: DragKind,
     start: Vec2,
     images: Vec<(Uuid, ImageGeometry)>,
+    /// The bounds of `images` before the drag.
+    bounds: Option<Rect>,
+    guides: Vec<SnapGuide>,
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +383,7 @@ fn edit_images(
     mut paste_image: MessageWriter<PasteImage>,
     mut video_action: MessageWriter<VideoAction>,
     mut model_action: MessageWriter<ModelAction>,
+    animations: Res<ModelAnimations>,
     mut local: Local<EditorInput>,
 ) {
     let (window_entity, window, cursor_icon) = *window;
@@ -271,6 +397,13 @@ fn edit_images(
     let center = camera_transform.translation.truncate();
     let to_world = |point| center + screen_offset(point, viewport.size()) * scale;
     let bottom = center.y - viewport.height() * scale * 0.5;
+    // Holding the shortcut modifier places images freely.
+    let snapping = |modifiers: &ButtonInput<KeyCode>| {
+        (!modifiers.any_pressed(SHORTCUT_MODIFIERS)).then_some(Snapping {
+            area: Rect::from_center_size(center, viewport.size() * scale),
+            tolerance: SNAP_TOLERANCE * scale,
+        })
+    };
     let EditorInput { pointer, modifiers } = &mut *local;
 
     for event in events.read() {
@@ -283,13 +416,25 @@ fn edit_images(
                 }
                 let point = to_world(event.position);
                 if focused && selection.drag.is_none() {
-                    let control = control_at(&images, point, scale, bottom, selection.volume_popup);
-                    selection.hover_video_control(control);
+                    let control = board_control_at(
+                        &images,
+                        &animations,
+                        point,
+                        scale,
+                        bottom,
+                        selection.volume_popup,
+                    );
+                    selection.hover_video_control(control.and_then(BoardControl::video));
                 }
             }
             WindowEvent::CursorLeft(event) if event.window == window_entity => {
                 if let Some(position) = pointer.take() {
-                    apply_drag(&mut images, &mut selection, to_world(position));
+                    apply_drag(
+                        &mut images,
+                        &mut selection,
+                        to_world(position),
+                        snapping(modifiers),
+                    );
                 }
             }
             WindowEvent::WindowFocused(event)
@@ -307,10 +452,19 @@ fn edit_images(
                         {
                             finish_drag(&images, &mut history, &mut selection);
                             let point = to_world(position);
-                            match control_at(&images, point, scale, bottom, selection.volume_popup)
-                            {
-                                Some((id, control)) => {
+                            match board_control_at(
+                                &images,
+                                &animations,
+                                point,
+                                scale,
+                                bottom,
+                                selection.volume_popup,
+                            ) {
+                                Some(BoardControl::Video(id, control)) => {
                                     selection.press_video_control(id, control, point);
+                                }
+                                Some(BoardControl::Animation(id, index)) => {
+                                    selection.drag = Some(Drag::ModelAnimation(id, index));
                                 }
                                 None => {
                                     begin_press(&images, &mut selection, point, position, scale)
@@ -320,15 +474,24 @@ fn edit_images(
                     }
                     ButtonState::Released => {
                         if let Some(position) = *pointer {
-                            apply_drag(&mut images, &mut selection, to_world(position));
+                            apply_drag(
+                                &mut images,
+                                &mut selection,
+                                to_world(position),
+                                snapping(modifiers),
+                            );
                         }
                         match &selection.drag {
                             Some(Drag::VideoPlayback(id))
                                 if focused
                                     && let Some(position) =
                                         pointer.filter(|p| viewport.contains(*p))
-                                    && let Some((target, VideoControl::Playback)) = control_at(
+                                    && let Some(BoardControl::Video(
+                                        target,
+                                        VideoControl::Playback,
+                                    )) = board_control_at(
                                         &images,
+                                        &animations,
                                         to_world(position),
                                         scale,
                                         bottom,
@@ -337,6 +500,22 @@ fn edit_images(
                                     && target == *id =>
                             {
                                 video_action.write(VideoAction::Toggle(*id));
+                            }
+                            // A press counts when it is released over the same button.
+                            Some(Drag::ModelAnimation(id, index))
+                                if focused
+                                    && let Some(position) =
+                                        pointer.filter(|p| viewport.contains(*p))
+                                    && board_control_at(
+                                        &images,
+                                        &animations,
+                                        to_world(position),
+                                        scale,
+                                        bottom,
+                                        selection.volume_popup,
+                                    ) == Some(BoardControl::Animation(*id, *index)) =>
+                            {
+                                model_action.write(ModelAction::ToggleAnimation(*id, *index));
                             }
                             Some(Drag::VideoSlider(slider)) => {
                                 video_action.write(slider.action());
@@ -366,7 +545,12 @@ fn edit_images(
                 }
                 if let Some(shortcut) = edit_shortcut(event, modifiers) {
                     if let Some(position) = *pointer {
-                        apply_drag(&mut images, &mut selection, to_world(position));
+                        apply_drag(
+                            &mut images,
+                            &mut selection,
+                            to_world(position),
+                            snapping(modifiers),
+                        );
                     }
                     finish_drag(&images, &mut history, &mut selection);
                     match shortcut {
@@ -419,7 +603,12 @@ fn edit_images(
         finish_drag(&images, &mut history, &mut selection);
     }
     if let Some(position) = *pointer {
-        apply_drag(&mut images, &mut selection, to_world(position));
+        apply_drag(
+            &mut images,
+            &mut selection,
+            to_world(position),
+            snapping(modifiers),
+        );
     }
 
     if let Some(Drag::VideoSlider(
@@ -434,9 +623,17 @@ fn edit_images(
     let point = pointer
         .filter(|p| focused && viewport.contains(*p))
         .map(to_world);
-    let control =
-        point.and_then(|point| control_at(&images, point, scale, bottom, selection.volume_popup));
-    selection.hover_video_control(control);
+    let control = point.and_then(|point| {
+        board_control_at(
+            &images,
+            &animations,
+            point,
+            scale,
+            bottom,
+            selection.volume_popup,
+        )
+    });
+    selection.hover_video_control(control.and_then(BoardControl::video));
     let icon = point.map_or(SystemCursorIcon::Default, |point| {
         if control.is_some() && selection.drag.is_none() {
             SystemCursorIcon::Pointer
@@ -577,7 +774,9 @@ fn cursor_at(
 ) -> SystemCursorIcon {
     match &selection.drag {
         Some(Drag::Marquee { .. }) => SystemCursorIcon::Crosshair,
-        Some(Drag::VideoSlider(_) | Drag::VideoPlayback(_)) => SystemCursorIcon::Pointer,
+        Some(Drag::VideoSlider(_) | Drag::VideoPlayback(_) | Drag::ModelAnimation(..)) => {
+            SystemCursorIcon::Pointer
+        }
         Some(Drag::ModelOrbit { .. }) => SystemCursorIcon::Grabbing,
         Some(Drag::Transform(drag)) => match drag.kind {
             DragKind::Resize { corner, .. } => resize_cursor(corner),
@@ -642,19 +841,30 @@ fn begin_drag(images: &BoardImages, selection: &mut ImageSelection, point: Vec2,
         return;
     };
 
-    let original_geometry = selection
+    let original_geometry: Vec<_> = selection
         .images
         .iter()
         .filter_map(|&id| images.get(id).map(|image| (id, image.geometry)))
         .collect();
+    let bounds = original_geometry
+        .iter()
+        .map(|(_, geometry)| geometry.rect())
+        .reduce(|bounds, rect| bounds.union(rect));
     selection.drag = Some(Drag::Transform(ImageDrag {
         kind,
         start: point,
         images: original_geometry,
+        bounds,
+        guides: Vec::new(),
     }));
 }
 
-fn apply_drag(images: &mut BoardImages, selection: &mut ImageSelection, point: Vec2) {
+fn apply_drag(
+    images: &mut BoardImages,
+    selection: &mut ImageSelection,
+    point: Vec2,
+    snapping: Option<Snapping>,
+) {
     let drag = match &mut selection.drag {
         Some(Drag::Marquee { end, .. }) => {
             *end = point;
@@ -674,10 +884,40 @@ fn apply_drag(images: &mut BoardImages, selection: &mut ImageSelection, point: V
             slider.drag_to(point);
             return;
         }
-        None | Some(Drag::VideoPlayback(_) | Drag::ModelOrbit { .. }) => return,
+        None
+        | Some(Drag::VideoPlayback(_) | Drag::ModelAnimation(..) | Drag::ModelOrbit { .. }) => {
+            return;
+        }
     };
+    // A press that has not moved yet leaves the images where they are.
+    let snapping = snapping.filter(|_| point != drag.start);
+    let targets = snapping.map_or_else(Vec::new, |snapping| {
+        let dragged: HashSet<_> = drag.images.iter().map(|&(id, _)| id).collect();
+        images
+            .query(Bounds::from_rect(snapping.area))
+            .into_iter()
+            .filter(|image| !dragged.contains(&image.id))
+            .map(|image| image.geometry.rect())
+            .collect::<Vec<_>>()
+    });
+    let tolerance = snapping.map_or(0.0, |snapping| snapping.tolerance);
+    drag.guides.clear();
     let (anchor, scale, offset) = match drag.kind {
-        DragKind::Move => (Vec2::ZERO, 1.0, point - drag.start),
+        DragKind::Move => {
+            let mut offset = point - drag.start;
+            if let Some(bounds) = drag.bounds
+                && !targets.is_empty()
+            {
+                let moved = Rect {
+                    min: bounds.min + offset,
+                    max: bounds.max + offset,
+                };
+                let (correction, guides) = snap_move(moved, &targets, tolerance);
+                offset += correction;
+                drag.guides = guides;
+            }
+            (Vec2::ZERO, 1.0, offset)
+        }
         DragKind::Resize { anchor, .. } if point == drag.start => (anchor, 1.0, Vec2::ZERO),
         DragKind::Resize {
             anchor,
@@ -688,7 +928,13 @@ fn apply_drag(images: &mut BoardImages, selection: &mut ImageSelection, point: V
         } => {
             // Use the selection's diagonal to keep all sizes and distances proportional.
             let displacement = point + offset - anchor;
-            let scale = (displacement.dot(diagonal) / diagonal.length_squared()).max(min_scale);
+            let mut scale = (displacement.dot(diagonal) / diagonal.length_squared()).max(min_scale);
+            if !targets.is_empty() {
+                let guides;
+                (scale, guides) =
+                    snap_resize(anchor, diagonal, scale, min_scale, &targets, tolerance);
+                drag.guides = guides;
+            }
             (anchor, scale, Vec2::ZERO)
         }
     };
@@ -740,9 +986,11 @@ fn spawn_selection_overlay(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
+    mut guide_materials: ResMut<Assets<SnapGuideMaterial>>,
 ) {
     let rectangle = meshes.add(Rectangle::new(1.0, 1.0));
     let blue = materials.add(SELECTION_BLUE);
+    let guides = [Vec2::Y, Vec2::X].map(|axis| guide_materials.add(SnapGuideMaterial::new(axis)));
     RectangleOutline::spawn(&mut commands, rectangle.clone(), blue.clone())
         .insert(ImageSelectionOutline);
     RectangleOutline::spawn(&mut commands, rectangle.clone(), blue.clone())
@@ -755,7 +1003,11 @@ fn spawn_selection_overlay(
             Visibility::Hidden,
             Pickable::IGNORE,
         ));
-    commands.insert_resource(SelectionOutlineAssets { rectangle, blue });
+    commands.insert_resource(SelectionOutlineAssets {
+        rectangle,
+        blue,
+        guides,
+    });
 
     let circle = meshes.add(Circle::new(1.0));
     let outline = materials.add(Color::BLACK);
@@ -907,6 +1159,67 @@ fn sync_member_outlines(
         }
     }
     for (entity, _, _) in outlines {
+        commands.entity(entity).despawn();
+    }
+}
+
+fn sync_snap_guides(
+    mut commands: Commands,
+    selection: Res<ImageSelection>,
+    assets: Res<SelectionOutlineAssets>,
+    camera: Single<&Projection, With<CanvasCamera>>,
+    mut materials: ResMut<Assets<SnapGuideMaterial>>,
+    mut lines: Query<
+        (
+            Entity,
+            &mut Transform,
+            &mut MeshMaterial2d<SnapGuideMaterial>,
+        ),
+        With<SnapGuideLine>,
+    >,
+) {
+    let Projection::Orthographic(projection) = *camera else {
+        return;
+    };
+    let guides = selection.snap_guides();
+    if guides.is_empty() && lines.is_empty() {
+        return;
+    }
+    for handle in &assets.guides {
+        if materials
+            .get(handle)
+            .is_some_and(|guide| guide.style.world_units_per_point != projection.scale)
+            && let Some(mut guide) = materials.get_mut(handle)
+        {
+            guide.style.world_units_per_point = projection.scale;
+        }
+    }
+    let thickness = SNAP_GUIDE_THICKNESS * projection.scale;
+    let mut lines = lines.iter_mut();
+    for guide in guides {
+        // The thickness also extends the line over the corners it joins.
+        let size = (guide.end - guide.start).abs() + Vec2::splat(thickness);
+        let transform =
+            Transform::from_translation(((guide.start + guide.end) * 0.5).extend(SNAP_GUIDE_DEPTH))
+                .with_scale(size.extend(1.0));
+        let vertical = guide.start.x == guide.end.x;
+        let material = &assets.guides[usize::from(!vertical)];
+        if let Some((_, mut current, mut current_material)) = lines.next() {
+            current.set_if_neq(transform);
+            if current_material.0 != *material {
+                current_material.0 = material.clone();
+            }
+        } else {
+            commands.spawn((
+                SnapGuideLine,
+                Mesh2d(assets.rectangle.clone()),
+                MeshMaterial2d(material.clone()),
+                transform,
+                Pickable::IGNORE,
+            ));
+        }
+    }
+    for (entity, _, _) in lines {
         commands.entity(entity).despawn();
     }
 }
@@ -1296,6 +1609,68 @@ pub(super) mod tests {
         assert!(app.world().resource::<ImageSelection>().images.is_empty());
         assert_eq!(cursor(&app, window), SystemCursorIcon::Default);
         assert!(shown_handles(&mut app).is_empty());
+    }
+
+    fn guide_lines(app: &mut App) -> usize {
+        app.world_mut()
+            .query_filtered::<(), With<SnapGuideLine>>()
+            .iter(app.world())
+            .count()
+    }
+
+    #[test]
+    fn dragged_image_snaps_to_a_neighbour_and_shows_guides_unless_the_modifier_is_held() {
+        let (mut app, window) = test_app(1.0);
+        spawn_image(&mut app, 0.0);
+        let moving = spawn_image(&mut app, 1.0);
+        set_image_position(&mut app, moving, Vec2::new(300.0, 0.0));
+        point_at(&mut app, window, 700.0, 300.0);
+        click(&mut app, window, ButtonState::Pressed);
+        app.update();
+        assert_eq!(guide_lines(&mut app), 0);
+
+        // Left edge 2 past the neighbour's right edge and 3 above its top, centre and bottom.
+        point_at(&mut app, window, 522.0, 297.0);
+        app.update();
+        assert_eq!(
+            geometry(app.world(), moving).translation,
+            Vec3::new(120.0, 0.0, 1.0)
+        );
+        assert_eq!(guide_lines(&mut app), 4);
+
+        let modifier = if cfg!(target_os = "macos") {
+            Key::Super
+        } else {
+            Key::Control
+        };
+        key(
+            &mut app,
+            window,
+            SHORTCUT_MODIFIERS[0],
+            modifier.clone(),
+            ButtonState::Pressed,
+        );
+        app.update();
+        assert_eq!(
+            geometry(app.world(), moving).translation,
+            Vec3::new(122.0, 3.0, 1.0)
+        );
+        assert_eq!(guide_lines(&mut app), 0);
+
+        key(
+            &mut app,
+            window,
+            SHORTCUT_MODIFIERS[0],
+            modifier,
+            ButtonState::Released,
+        );
+        click(&mut app, window, ButtonState::Released);
+        app.update();
+        assert_eq!(
+            geometry(app.world(), moving).translation,
+            Vec3::new(120.0, 0.0, 1.0)
+        );
+        assert_eq!(guide_lines(&mut app), 0);
     }
 
     #[test]

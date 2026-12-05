@@ -27,7 +27,7 @@ use bevy::{
 use uuid::Uuid;
 
 use board_images::BoardImages;
-use image_editing::ImageSelection;
+use image_editing::{ImageSelection, SnapGuideMaterial};
 pub(crate) use model::ModelSourcePlugin;
 use model::{ModelAction, model_viewport_at};
 
@@ -49,20 +49,24 @@ pub(crate) struct CanvasPlugin;
 impl Plugin for CanvasPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "grid.wesl");
-        app.add_plugins(Material2dPlugin::<GridMaterial>::default())
-            .add_plugins((
-                rectangle_outline::RectangleOutlinePlugin,
-                board_images::BoardImagesPlugin,
-                images::ImageImportPlugin,
-                image_editing::ImageEditingPlugin,
-                image_debug::ImageDebugPlugin,
-                persistence::BoardPersistencePlugin,
-                video::VideoPlugin,
-                model::ModelPlugin,
-            ))
-            .insert_resource(ClearColor(BACKGROUND))
-            .add_systems(Startup, setup_canvas)
-            .add_systems(Update, (navigate_canvas, fit_grid_to_window).chain());
+        embedded_asset!(app, "snap_guide.wesl");
+        app.add_plugins((
+            Material2dPlugin::<GridMaterial>::default(),
+            Material2dPlugin::<SnapGuideMaterial>::default(),
+        ))
+        .add_plugins((
+            rectangle_outline::RectangleOutlinePlugin,
+            board_images::BoardImagesPlugin,
+            images::ImageImportPlugin,
+            image_editing::ImageEditingPlugin,
+            image_debug::ImageDebugPlugin,
+            persistence::BoardPersistencePlugin,
+            video::VideoPlugin,
+            model::ModelPlugin,
+        ))
+        .insert_resource(ClearColor(BACKGROUND))
+        .add_systems(Startup, setup_canvas)
+        .add_systems(Update, (navigate_canvas, fit_grid_to_window).chain());
     }
 }
 

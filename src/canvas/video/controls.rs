@@ -100,7 +100,7 @@ impl ControlLayout {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::canvas) enum VideoControl {
     Playback,
     Seek(Rect),
@@ -313,7 +313,7 @@ fn speaker_distance(x: f32, y: f32) -> f32 {
     box_distance.min(cone_distance).min(wave_distance)
 }
 
-fn play_distance(x: f32, y: f32) -> f32 {
+pub(in crate::canvas) fn play_distance(x: f32, y: f32) -> f32 {
     (7.0 - x).max((y - 12.0).abs() - (19.0 - x) * 0.55)
 }
 
@@ -322,7 +322,8 @@ fn pause_distance(x: f32, y: f32) -> f32 {
     horizontal.max((y - 12.0).abs() - 6.5)
 }
 
-fn control_icon(distance: impl Fn(f32, f32) -> f32) -> Image {
+/// Draws a white 24-point icon from a signed distance in points, at three pixels per point.
+pub(in crate::canvas) fn control_icon(distance: impl Fn(f32, f32) -> f32) -> Image {
     const SIZE: u32 = 72;
     let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
