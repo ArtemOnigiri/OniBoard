@@ -22,6 +22,7 @@ use super::{
     model::{ModelAnimations, ModelFile, ModelOrbit, ModelView, is_model, list_bounds},
     navigate_canvas,
     quad_tree::{Bounds, QuadTree},
+    shader::{ShaderHistory, ShaderItem},
     video::{VideoClip, VideoPlayback, VideoPlayer, control_reach, controls_bounds, is_video},
 };
 
@@ -53,13 +54,37 @@ pub(super) struct ImageAsset {
 #[derive(Clone)]
 pub(super) struct ImageSnapshot {
     pub id: Uuid,
-    pub asset: Arc<ImageAsset>,
+    pub content: ImageContent,
     pub geometry: ImageGeometry,
     pub playback: VideoPlayback,
     pub orbit: ModelOrbit,
 }
 
+#[derive(Clone)]
+pub(super) enum ImageContent {
+    Media(Arc<ImageAsset>),
+    Shader(Arc<str>),
+}
+
 impl ImageSnapshot {
+    pub(super) fn media(&self) -> Option<&Arc<ImageAsset>> {
+        match &self.content {
+            ImageContent::Media(asset) => Some(asset),
+            ImageContent::Shader(_) => None,
+        }
+    }
+
+    pub(super) fn shader(&self) -> Option<&Arc<str>> {
+        match &self.content {
+            ImageContent::Shader(source) => Some(source),
+            ImageContent::Media(_) => None,
+        }
+    }
+
+    pub(super) fn is_video(&self) -> bool {
+        self.media().is_some_and(|asset| is_video(&asset.path))
+    }
+
     pub(super) fn compare_depth(&self, other: &Self) -> Ordering {
         self.geometry
             .translation
@@ -74,9 +99,10 @@ pub(super) struct BoardImages {
     images: HashMap<Uuid, ImageSnapshot>,
     index: QuadTree,
     revision: u64,
-    playback_revision: u64,
+    state_revision: u64,
     video_count: usize,
     models: HashSet<Uuid>,
+    shader_histories: HashMap<Uuid, ShaderHistory>,
 }
 
 impl BoardImages {
@@ -85,7 +111,7 @@ impl BoardImages {
     }
 
     pub(super) fn save_revision(&self) -> (u64, u64) {
-        (self.revision, self.playback_revision)
+        (self.revision, self.state_revision)
     }
 
     pub(super) fn update_video_playback(
@@ -97,19 +123,33 @@ impl BoardImages {
         if let Some(item) = self.images.get_mut(&id) {
             // Keep the latest frame for closing and viewport changes without requesting a save per frame.
             item.playback = playback;
-            self.playback_revision += u64::from(checkpoint);
+            self.state_revision += u64::from(checkpoint);
         }
     }
 
     pub(super) fn update_model_orbit(&mut self, id: Uuid, orbit: ModelOrbit, checkpoint: bool) {
         if let Some(item) = self.images.get_mut(&id) {
             item.orbit = orbit;
-            self.playback_revision += u64::from(checkpoint);
+            self.state_revision += u64::from(checkpoint);
         }
     }
 
     pub(super) fn get(&self, id: Uuid) -> Option<&ImageSnapshot> {
         self.images.get(&id)
+    }
+
+    pub(super) fn set_shader_source(&mut self, id: Uuid, source: Arc<str>) {
+        if let Some(item) = self.images.get_mut(&id)
+            && let ImageContent::Shader(current) = &mut item.content
+            && *current != source
+        {
+            *current = source;
+            self.state_revision += 1;
+        }
+    }
+
+    pub(super) fn shader_history(&mut self, id: Uuid) -> &mut ShaderHistory {
+        self.shader_histories.entry(id).or_default()
     }
 
     pub(super) fn at(&self, point: Vec2) -> Option<&ImageSnapshot> {
@@ -140,11 +180,12 @@ impl BoardImages {
         }
         let id = image.id;
         let bounds = image.geometry.bounds();
-        let model = is_model(&image.asset.path);
-        self.video_count += usize::from(is_video(&image.asset.path));
+        let model = image.media().is_some_and(|asset| is_model(&asset.path));
+        self.video_count += usize::from(image.is_video());
         if let Some(previous) = self.images.insert(id, image) {
             self.index.remove(id, previous.geometry.bounds());
-            self.video_count -= usize::from(is_video(&previous.asset.path));
+            self.video_count -= usize::from(previous.is_video());
+            self.shader_histories.remove(&id);
         }
         if model {
             self.models.insert(id);
@@ -158,8 +199,9 @@ impl BoardImages {
     pub(super) fn remove(&mut self, id: Uuid) -> Option<ImageSnapshot> {
         let image = self.images.remove(&id)?;
         self.index.remove(id, image.geometry.bounds());
-        self.video_count -= usize::from(is_video(&image.asset.path));
+        self.video_count -= usize::from(image.is_video());
         self.models.remove(&id);
+        self.shader_histories.remove(&id);
         self.revision += 1;
         Some(image)
     }
@@ -356,6 +398,7 @@ fn sync_visible_images(
     window: Single<&Window, With<PrimaryWindow>>,
     (mut view, mut textures): (ResMut<BoardView>, ResMut<Assets<Image>>),
     mut sprites: Query<(Entity, &BoardImage, &mut Transform, &mut Sprite), Without<CanvasCamera>>,
+    shaders: Query<(Entity, &ShaderItem)>,
     loader: Option<Res<PreviewLoader>>,
     selection: Option<Res<ImageSelection>>,
     animations: Option<Res<ModelAnimations>>,
@@ -400,7 +443,7 @@ fn sync_visible_images(
         let mut visible = board.query(area.extend_y(below, video_reach));
         visible.retain(|image| {
             area.overlaps(image.geometry.bounds())
-                || is_video(&image.asset.path)
+                || image.is_video()
                     && area.overlaps(controls_bounds(
                         image.geometry.rect(),
                         scale,
@@ -412,13 +455,20 @@ fn sync_visible_images(
         if let Some(animations) = animations {
             visible.extend(board.models().filter(|model| {
                 !area.overlaps(model.geometry.bounds())
-                    && list_bounds(animations, &model.asset.path, model.geometry.rect())
-                        .is_some_and(|list| area.overlaps(list))
+                    && model.media().is_some_and(|asset| {
+                        list_bounds(animations, &asset.path, model.geometry.rect())
+                            .is_some_and(|list| area.overlaps(list))
+                    })
             }));
         }
         visible
     });
     let mut entering: HashSet<_> = visible.iter().map(|image| image.id).collect();
+    for (entity, shader) in &shaders {
+        if !entering.remove(&shader.id) {
+            commands.entity(entity).despawn();
+        }
+    }
     for (entity, image, transform, sprite) in &mut sprites {
         if !entering.remove(&image.id) {
             commands.entity(entity).despawn();
@@ -436,7 +486,7 @@ fn sync_visible_images(
     let mut visible_assets = HashSet::new();
     let mut queued = VecDeque::new();
     for image in &visible {
-        let asset = &image.asset;
+        let Some(asset) = image.media() else { continue };
         if !visible_assets.insert(asset.path.as_str()) {
             continue;
         }
@@ -478,11 +528,15 @@ fn sync_visible_images(
         .collect();
     entering.sort_unstable_by(|left, right| left.compare_depth(right));
     for image in entering {
+        let Some(asset) = image.media() else {
+            commands.spawn(ShaderItem { id: image.id });
+            continue;
+        };
         let ImageGeometry { translation, size } = image.geometry;
         let mut object = BoardImage {
             id: image.id,
-            asset: image.asset.path.clone(),
-            pending: image.asset.pending.clone(),
+            asset: asset.path.clone(),
+            pending: asset.pending.clone(),
             thumbnail: None,
         };
         let mut sprite = Sprite {
@@ -490,7 +544,7 @@ fn sync_visible_images(
             ..default()
         };
         let mut visibility = Visibility::Hidden;
-        let preview = match &view.previews[&image.asset.path].state {
+        let preview = match &view.previews[&asset.path].state {
             PreviewState::Ready(preview) => Some(preview),
             _ => None,
         };
@@ -674,14 +728,14 @@ mod tests {
                     geometry,
                     playback: Default::default(),
                     orbit: Default::default(),
-                    asset: Arc::new(ImageAsset {
+                    content: ImageContent::Media(Arc::new(ImageAsset {
                         path: id.to_string(),
                         pending: Some(Arc::new(Mutex::new(Some(ImagePixels::Static {
                             original: Image::default(),
                             thumbnail: None,
                             prepared_preview: Some(Image::default()),
                         })))),
-                    }),
+                    })),
                 });
             id
         };
@@ -746,7 +800,8 @@ mod tests {
             .resource::<BoardImages>()
             .get(distant)
             .unwrap()
-            .asset
+            .media()
+            .unwrap()
             .path;
         let entry = &world.resource::<BoardView>().previews[distant_path];
         let deadline = entry.expires_at.unwrap();

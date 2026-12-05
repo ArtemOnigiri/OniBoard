@@ -14,8 +14,8 @@ use std::{
 use super::{
     CanvasCamera,
     board_images::{
-        BoardImages, ImageAsset, ImageGeometry, ImageLayers, ImageSnapshot, PreviewLoader,
-        SyncVisibleImages,
+        BoardImages, ImageAsset, ImageContent, ImageGeometry, ImageLayers, ImageSnapshot,
+        PreviewLoader, SyncVisibleImages,
     },
     image_editing::ImageSelection,
     images::{ImagePixels, PendingImage},
@@ -47,7 +47,13 @@ impl Plugin for BoardPersistencePlugin {
                     .before(AssetTrackingSystems),
             )
             .add_systems(Update, detail::update_image_detail.after(SyncVisibleImages))
-            .add_systems(PostUpdate, (autosave_board, camera::track_camera));
+            .add_systems(
+                PostUpdate,
+                (
+                    autosave_board.after(super::shader::save_source),
+                    camera::track_camera,
+                ),
+            );
     }
 }
 
@@ -212,23 +218,30 @@ fn load_board(
 
     let mut assets = HashMap::new();
     for item in &document.items {
-        let asset = item.content.asset();
-        let asset = assets.entry(asset).or_insert_with(|| {
-            Arc::new(ImageAsset {
-                path: asset.to_owned(),
-                pending: None,
-            })
-        });
+        let content = match &item.content {
+            ItemContent::Shader { source } => ImageContent::Shader(Arc::from(source.as_str())),
+            ItemContent::Image { asset }
+            | ItemContent::Video { asset, .. }
+            | ItemContent::Model { asset, .. } => {
+                let asset = assets.entry(asset).or_insert_with(|| {
+                    Arc::new(ImageAsset {
+                        path: asset.clone(),
+                        pending: None,
+                    })
+                });
+                ImageContent::Media(Arc::clone(asset))
+            }
+        };
         board.insert(ImageSnapshot {
             id: item.id,
-            asset: Arc::clone(asset),
+            content,
             playback: match &item.content {
                 ItemContent::Video { playback, .. } => playback.normalized(),
-                ItemContent::Image { .. } | ItemContent::Model { .. } => Default::default(),
+                _ => Default::default(),
             },
             orbit: match &item.content {
                 ItemContent::Model { view, .. } => view.normalized(),
-                ItemContent::Image { .. } | ItemContent::Video { .. } => Default::default(),
+                _ => Default::default(),
             },
             geometry: ImageGeometry {
                 translation: Vec3::new(item.x, item.y, layers.next()),
@@ -363,26 +376,28 @@ fn board_snapshot(board: &BoardImages) -> BoardSnapshot {
             y: translation.y,
             width: size.x,
             height: size.y,
-            content: if is_video(&object.asset.path) {
-                ItemContent::Video {
-                    asset: object.asset.path.clone(),
+            content: match &object.content {
+                ImageContent::Shader(source) => ItemContent::Shader {
+                    source: source.to_string(),
+                },
+                ImageContent::Media(asset) if is_video(&asset.path) => ItemContent::Video {
+                    asset: asset.path.clone(),
                     playback: object.playback,
-                }
-            } else if is_model(&object.asset.path) {
-                ItemContent::Model {
-                    asset: object.asset.path.clone(),
+                },
+                ImageContent::Media(asset) if is_model(&asset.path) => ItemContent::Model {
+                    asset: asset.path.clone(),
                     view: object.orbit,
-                }
-            } else {
-                ItemContent::Image {
-                    asset: object.asset.path.clone(),
-                }
+                },
+                ImageContent::Media(asset) => ItemContent::Image {
+                    asset: asset.path.clone(),
+                },
             },
         });
-        if let Some(pending) = &object.asset.pending
+        if let Some(asset) = object.media()
+            && let Some(pending) = &asset.pending
             && pending.lock().unwrap().is_some()
         {
-            images.push((object.asset.path.clone(), Arc::clone(pending)));
+            images.push((asset.path.clone(), Arc::clone(pending)));
         }
     }
     BoardSnapshot {
@@ -577,7 +592,7 @@ mod tests {
             .resource_mut::<BoardImages>()
             .insert(ImageSnapshot {
                 id,
-                asset: PreparedImage::new(image).unwrap().into_asset(),
+                content: ImageContent::Media(PreparedImage::new(image).unwrap().into_asset()),
                 playback: Default::default(),
                 orbit: Default::default(),
                 geometry: ImageGeometry {
@@ -590,6 +605,38 @@ mod tests {
 
     fn board_image(app: &App, id: Uuid) -> &ImageSnapshot {
         app.world().resource::<BoardImages>().get(id).unwrap()
+    }
+
+    #[test]
+    fn shader_draft_and_geometry_survive_a_reopen() {
+        let directory = TestDirectory::new();
+        let (mut app, window) = test_app(&directory.0);
+        let geometry = ImageGeometry {
+            translation: Vec3::new(85.0, -42.0, 0.0),
+            size: Vec2::new(960.0, 384.0),
+        };
+        let id = Uuid::new_v4();
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .insert(ImageSnapshot {
+                id,
+                content: ImageContent::Shader(Arc::from("initial code")),
+                geometry,
+                playback: default(),
+                orbit: default(),
+            });
+        flush(&mut app, window);
+        let edited = "void mainImage(out vec4 color, in vec2 pixel) {\n";
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .set_shader_source(id, Arc::from(edited));
+        flush(&mut app, window);
+        drop(app);
+
+        let (reopened, _) = test_app(&directory.0);
+        let item = board_image(&reopened, id);
+        assert_eq!(item.geometry, geometry);
+        assert_eq!(item.shader().unwrap().as_ref(), edited);
     }
 
     fn set_image_x(app: &mut App, id: Uuid, x: f32) {
@@ -682,7 +729,7 @@ mod tests {
             .resource_mut::<BoardImages>()
             .insert(ImageSnapshot {
                 id,
-                asset: Arc::clone(&asset),
+                content: ImageContent::Media(Arc::clone(&asset)),
                 geometry,
                 playback: Default::default(),
                 orbit: Default::default(),
@@ -783,7 +830,7 @@ mod tests {
             .resource_mut::<BoardImages>()
             .insert(ImageSnapshot {
                 id,
-                asset: Arc::clone(&asset),
+                content: ImageContent::Media(Arc::clone(&asset)),
                 geometry,
                 playback: Default::default(),
                 orbit: view,
@@ -823,7 +870,7 @@ mod tests {
             .resource_mut::<BoardImages>()
             .insert(ImageSnapshot {
                 id,
-                asset,
+                content: ImageContent::Media(asset),
                 playback: Default::default(),
                 orbit: Default::default(),
                 geometry: ImageGeometry {
@@ -836,7 +883,7 @@ mod tests {
         assert_eq!(fs::read(directory.0.join(&path)).unwrap(), bytes);
 
         let (mut app, _) = test_app(&directory.0);
-        assert_eq!(board_image(&app, id).asset.path, path);
+        assert_eq!(board_image(&app, id).media().unwrap().path, path);
         wait_for_previews(&mut app);
         let world = app.world_mut();
         let (image, sprite) = world
@@ -1009,8 +1056,8 @@ mod tests {
         let small_id = add_sized_image(&mut app, 1.0, UVec2::splat(256), [60, 80, 100, 255]);
         flush(&mut app, window);
 
-        let large = &board_image(&app, large_id).asset;
-        let small = &board_image(&app, small_id).asset;
+        let large = board_image(&app, large_id).media().unwrap();
+        let small = board_image(&app, small_id).media().unwrap();
         assert!(large.pending.as_ref().unwrap().lock().unwrap().is_none());
         assert!(directory.0.join(&large.path).is_file());
         assert!(directory.0.join(&small.path).is_file());
@@ -1159,11 +1206,15 @@ mod tests {
         let previous = add_image(&mut app, 0.0, [255, 0, 0, 255]);
         flush(&mut app, window);
         let last_save = fs::read(&manifest).unwrap();
-        let previous_asset = directory.0.join(&board_image(&app, previous).asset.path);
+        let previous_asset = directory
+            .0
+            .join(&board_image(&app, previous).media().unwrap().path);
 
         let id = add_image(&mut app, 0.0, [0, 0, 0, 255]);
         set_image_x(&mut app, id, 200.0);
-        let asset = directory.0.join(&board_image(&app, id).asset.path);
+        let asset = directory
+            .0
+            .join(&board_image(&app, id).media().unwrap().path);
         fs::create_dir(&asset).unwrap();
         point_at(&mut app, window, 400.0, 300.0);
         button(&mut app, window, ButtonState::Pressed);
@@ -1192,7 +1243,11 @@ mod tests {
         set_image_x(&mut app, other_id, 200.0);
         flush(&mut app, window);
 
-        let image_path = |app: &App, entity| directory.0.join(&board_image(app, entity).asset.path);
+        let image_path = |app: &App, entity| {
+            directory
+                .0
+                .join(&board_image(app, entity).media().unwrap().path)
+        };
         let shared = image_path(&app, back_id);
         let other_file = image_path(&app, other_id);
         assert_eq!(shared, image_path(&app, front_id));
@@ -1247,7 +1302,9 @@ mod tests {
         let directory = TestDirectory::new();
         let (mut app, window) = test_app(&directory.0);
         let image = add_image(&mut app, 0.0, [255, 0, 0, 255]);
-        let asset = directory.0.join(&board_image(&app, image).asset.path);
+        let asset = directory
+            .0
+            .join(&board_image(&app, image).media().unwrap().path);
         app.update();
         assert!(app.world().resource::<BoardStorage>().saving);
 
@@ -1267,7 +1324,7 @@ mod tests {
         let (mut app, window) = test_app(&directory.0);
         let image = add_image(&mut app, 0.0, [255, 0, 0, 255]);
         flush(&mut app, window);
-        let asset = board_image(&app, image).asset.path.clone();
+        let asset = board_image(&app, image).media().unwrap().path.clone();
         drop(app);
         let legacy_document = serde_json::json!({
             "format_version": 1,

@@ -22,7 +22,8 @@ use controls::{CONTROL_COUNT, sync_video_controls};
 use decoder::{DecodeEnd, FrameDecoder, MediaProcess};
 
 pub(super) use controls::{
-    VideoControl, control_at, control_icon, control_reach, controls_bounds, play_distance,
+    VideoControl, control_at, control_icon, control_reach, controls_bounds, pause_distance,
+    play_distance,
 };
 #[cfg(test)]
 pub(super) use decoder::write_test_video;
@@ -427,7 +428,7 @@ mod tests {
             .resource_mut::<BoardImages>()
             .insert(ImageSnapshot {
                 id,
-                asset: video,
+                content: super::super::board_images::ImageContent::Media(video),
                 playback: Default::default(),
                 orbit: Default::default(),
                 geometry: ImageGeometry {

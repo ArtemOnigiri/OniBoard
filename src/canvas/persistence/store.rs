@@ -68,6 +68,7 @@ impl BoardDocument {
                 ItemContent::Model { asset, .. } => {
                     model_name(asset)?;
                 }
+                ItemContent::Shader { .. } => {}
             }
         }
         Ok(())
@@ -101,14 +102,9 @@ pub(super) enum ItemContent {
         #[serde(default, skip_serializing_if = "ModelOrbit::is_default")]
         view: ModelOrbit,
     },
-}
-
-impl ItemContent {
-    pub(super) fn asset(&self) -> &str {
-        match self {
-            Self::Image { asset } | Self::Video { asset, .. } | Self::Model { asset, .. } => asset,
-        }
-    }
+    Shader {
+        source: String,
+    },
 }
 
 pub(super) struct BoardDirectory {

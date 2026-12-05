@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::board_images::{BoardImages, ImageGeometry, ImageSnapshot};
 
-const HISTORY_LIMIT: usize = 100;
+pub(super) const HISTORY_LIMIT: usize = 100;
 
 #[derive(Resource, Default)]
 pub(super) struct ImageHistory {
@@ -43,13 +43,13 @@ impl ImageHistory {
     pub(super) fn step(&mut self, images: &mut BoardImages, step: HistoryStep) {
         match step {
             HistoryStep::Undo => {
-                if let Some(edit) = self.undo.pop_back() {
+                if let Some(mut edit) = self.undo.pop_back() {
                     edit.apply(images, step);
                     self.redo.push(edit);
                 }
             }
             HistoryStep::Redo => {
-                if let Some(edit) = self.redo.pop() {
+                if let Some(mut edit) = self.redo.pop() {
                     edit.apply(images, step);
                     self.undo.push_back(edit);
                 }
@@ -59,7 +59,7 @@ impl ImageHistory {
 }
 
 impl ImageEdit {
-    fn apply(&self, images: &mut BoardImages, step: HistoryStep) {
+    fn apply(&mut self, images: &mut BoardImages, step: HistoryStep) {
         match (self, step) {
             (Self::Insert(snapshots), HistoryStep::Redo)
             | (Self::Delete(snapshots), HistoryStep::Undo) => {
@@ -70,7 +70,11 @@ impl ImageEdit {
             (Self::Insert(snapshots), HistoryStep::Undo)
             | (Self::Delete(snapshots), HistoryStep::Redo) => {
                 for snapshot in snapshots {
-                    images.remove(snapshot.id);
+                    if let Some(removed) = images.remove(snapshot.id)
+                        && removed.shader().is_some()
+                    {
+                        snapshot.content = removed.content;
+                    }
                 }
             }
             (Self::Geometry(changes), _) => {

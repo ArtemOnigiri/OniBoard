@@ -10,6 +10,7 @@ mod model;
 mod persistence;
 mod quad_tree;
 mod rectangle_outline;
+mod shader;
 mod video;
 
 use std::time::{Duration, Instant};
@@ -17,10 +18,12 @@ use std::time::{Duration, Instant};
 use bevy::{
     asset::embedded_asset,
     input::{gestures::PinchGesture, mouse::MouseScrollUnit},
+    input_focus::InputFocus,
     prelude::*,
     render::render_resource::{AsBindGroup, ShaderType},
     shader::ShaderRef,
     sprite_render::{Material2d, Material2dPlugin},
+    text::{EditableText, TextEdit},
     window::{PrimaryWindow, WindowEvent},
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
@@ -30,6 +33,7 @@ use board_images::BoardImages;
 use image_editing::{ImageSelection, SnapGuideMaterial};
 pub(crate) use model::ModelSourcePlugin;
 use model::{ModelAction, model_viewport_at};
+use shader::{ShaderEditor, ShaderPanel, panel_at};
 
 const BACKGROUND: Color = Color::srgb_u8(34, 34, 34);
 const GRID_DEPTH: f32 = -900.0;
@@ -63,6 +67,7 @@ impl Plugin for CanvasPlugin {
             persistence::BoardPersistencePlugin,
             video::VideoPlugin,
             model::ModelPlugin,
+            shader::ShaderItemPlugin,
         ))
         .insert_resource(ClearColor(BACKGROUND))
         .add_systems(Startup, setup_canvas)
@@ -114,6 +119,7 @@ fn setup_canvas(
 #[derive(Default)]
 struct GestureTarget {
     model: Option<Uuid>,
+    editor: Option<Entity>,
     until: Option<Instant>,
 }
 
@@ -124,6 +130,8 @@ fn navigate_canvas(
     board: Res<BoardImages>,
     selection: Res<ImageSelection>,
     mut model_action: MessageWriter<ModelAction>,
+    focus: Option<Res<InputFocus>>,
+    mut editors: Query<(&ShaderEditor, &mut EditableText)>,
     mut gesture: Local<GestureTarget>,
 ) {
     let (window_entity, window) = *window;
@@ -152,12 +160,37 @@ fn navigate_canvas(
             // board, so that navigating the board does not catch models passing under the cursor.
             let now = Instant::now();
             if gesture.until.is_none_or(|until| until < now) {
+                let point = center + cursor_offset * scale;
                 gesture.model = window
                     .cursor_position()
-                    .and_then(|_| model_viewport_at(&board, center + cursor_offset * scale))
+                    .and_then(|_| model_viewport_at(&board, point))
                     .filter(|&id| selection.contains(id));
+                gesture.editor = focus
+                    .as_deref()
+                    .and_then(InputFocus::get)
+                    .filter(|&entity| {
+                        matches!(event, WindowEvent::MouseWheel(_))
+                            && window.cursor_position().is_some()
+                            && editors.get(entity).is_ok_and(|(editor, _)| {
+                                panel_at(&board, point) == Some((editor.0, ShaderPanel::Editor))
+                            })
+                    });
             }
             gesture.until = Some(now + GESTURE_LATCH);
+            if let Some(entity) = gesture.editor
+                && focus.as_deref().and_then(InputFocus::get) == Some(entity)
+                && let WindowEvent::MouseWheel(scroll) = event
+                && let Ok((editor, mut text)) = editors.get_mut(entity)
+                && let Some(item) = board.get(editor.0)
+            {
+                text.queue_edit(TextEdit::ScrollBy(shader::editor_scroll(
+                    item.geometry,
+                    scroll,
+                    scale,
+                    window.scale_factor(),
+                )));
+                continue;
+            }
             if let Some(id) = gesture.model {
                 model_action.write(match event {
                     WindowEvent::MouseWheel(scroll) => match scroll.unit {

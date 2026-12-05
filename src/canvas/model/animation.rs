@@ -206,7 +206,7 @@ pub(in crate::canvas) fn animation_row_at(
     let (item, index) = board
         .models()
         .filter_map(|item| {
-            let names = animations.names(&item.asset.path)?;
+            let names = animations.names(&item.media()?.path)?;
             let index = names
                 .layout(item.geometry.rect())
                 .row_at(point, names.len())?;

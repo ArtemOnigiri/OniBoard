@@ -1,5 +1,6 @@
 use bevy::{
     input::{ButtonState, keyboard::KeyboardInput},
+    input_focus::InputFocus,
     prelude::*,
     render::render_resource::{AsBindGroup, ShaderType},
     shader::ShaderRef,
@@ -22,7 +23,11 @@ use super::{
     quad_tree::Bounds,
     rectangle_outline::RectangleOutline,
     screen_offset,
-    video::{VideoAction, VideoControl, control_at, is_video},
+    shader::{
+        ShaderEditor, ShaderHistoryStep, ShaderMouse, ShaderPanel, ShaderPlayback, add_shader,
+        panel_at,
+    },
+    video::{VideoAction, VideoControl, control_at},
 };
 
 mod snapping;
@@ -72,6 +77,9 @@ impl Plugin for ImageEditingPlugin {
             .add_message::<PasteImage>()
             .add_message::<VideoAction>()
             .add_message::<ModelAction>()
+            .add_message::<ShaderMouse>()
+            .add_message::<ShaderPlayback>()
+            .add_message::<ShaderHistoryStep>()
             .init_resource::<ModelAnimations>()
             .add_systems(Startup, spawn_selection_overlay)
             .add_systems(
@@ -98,6 +106,11 @@ pub(super) struct ImageSelection {
 impl ImageSelection {
     pub(super) fn contains(&self, id: Uuid) -> bool {
         self.images.contains(&id)
+    }
+
+    pub(super) fn resize_handle_at(&self, images: &BoardImages, point: Vec2, scale: f32) -> bool {
+        self.bounds(images)
+            .is_some_and(|bounds| corner_at(bounds, point, scale).is_some())
     }
 
     pub(super) fn is_dragging(&self) -> bool {
@@ -266,6 +279,7 @@ enum Drag {
         id: Uuid,
         pointer: Vec2,
     },
+    ShaderPreview(Uuid),
 }
 
 /// A button or slider drawn next to an item.
@@ -383,6 +397,13 @@ fn edit_images(
     mut paste_image: MessageWriter<PasteImage>,
     mut video_action: MessageWriter<VideoAction>,
     mut model_action: MessageWriter<ModelAction>,
+    (focus, editors, mut shader_mouse, mut shader_history): (
+        Option<Res<InputFocus>>,
+        Query<(), With<ShaderEditor>>,
+        MessageWriter<ShaderMouse>,
+        MessageWriter<ShaderHistoryStep>,
+    ),
+    mut shader_playback: MessageWriter<ShaderPlayback>,
     animations: Res<ModelAnimations>,
     mut local: Local<EditorInput>,
 ) {
@@ -405,6 +426,9 @@ fn edit_images(
         })
     };
     let EditorInput { pointer, modifiers } = &mut *local;
+    let shader_editor = focus
+        .and_then(|focus| focus.get())
+        .filter(|&entity| editors.contains(entity));
 
     for event in events.read() {
         match event {
@@ -415,6 +439,9 @@ fn edit_images(
                     *pointer = event.position;
                 }
                 let point = to_world(event.position);
+                if let Some(Drag::ShaderPreview(id)) = selection.drag {
+                    shader_mouse.write(ShaderMouse::Move(id, point));
+                }
                 if focused && selection.drag.is_none() {
                     let control = board_control_at(
                         &images,
@@ -441,7 +468,7 @@ fn edit_images(
                 if event.window == window_entity && !event.focused =>
             {
                 modifiers.reset_all();
-                finish_drag(&images, &mut history, &mut selection);
+                finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
             }
             WindowEvent::MouseButtonInput(event)
                 if event.window == window_entity && event.button == MouseButton::Left =>
@@ -450,8 +477,26 @@ fn edit_images(
                     ButtonState::Pressed => {
                         if focused && let Some(position) = pointer.filter(|p| viewport.contains(*p))
                         {
-                            finish_drag(&images, &mut history, &mut selection);
+                            finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
                             let point = to_world(position);
+                            if !selection.resize_handle_at(&images, point, scale)
+                                && let Some((id, panel)) = panel_at(&images, point)
+                            {
+                                if !selection.contains(id) {
+                                    selection.images = vec![id];
+                                }
+                                match panel {
+                                    ShaderPanel::Preview => {
+                                        selection.drag = Some(Drag::ShaderPreview(id));
+                                        shader_mouse.write(ShaderMouse::Press(id, point));
+                                    }
+                                    ShaderPanel::Playback => {
+                                        shader_playback.write(ShaderPlayback(id));
+                                    }
+                                    ShaderPanel::Editor => {}
+                                }
+                                continue;
+                            }
                             match board_control_at(
                                 &images,
                                 &animations,
@@ -522,7 +567,7 @@ fn edit_images(
                             }
                             _ => {}
                         }
-                        finish_drag(&images, &mut history, &mut selection);
+                        finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
                     }
                 }
             }
@@ -530,20 +575,43 @@ fn edit_images(
                 if event.key_code == KeyCode::Space {
                     if event.state == ButtonState::Pressed
                         && !event.repeat
+                        && shader_editor.is_none()
                         && modifiers.get_pressed().next().is_none()
                     {
                         for &id in &selection.images {
-                            if images
-                                .get(id)
-                                .is_some_and(|image| is_video(&image.asset.path))
-                            {
+                            if images.get(id).is_some_and(ImageSnapshot::is_video) {
                                 video_action.write(VideoAction::Toggle(id));
                             }
                         }
                     }
                     continue;
                 }
+                // G adds a shader item in the middle of the view.
+                if event.key_code == KeyCode::KeyG
+                    && shader_editor.is_none()
+                    && modifiers.get_pressed().next().is_none()
+                {
+                    if event.state == ButtonState::Pressed && !event.repeat {
+                        finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
+                        let id = add_shader(
+                            center,
+                            viewport.size(),
+                            scale,
+                            &mut images,
+                            &mut layers,
+                            &mut history,
+                        );
+                        selection.images = vec![id];
+                    }
+                    continue;
+                }
                 if let Some(shortcut) = edit_shortcut(event, modifiers) {
+                    if let Some(editor) = shader_editor {
+                        if let EditShortcut::History(step) = shortcut {
+                            shader_history.write(ShaderHistoryStep { editor, step });
+                        }
+                        continue;
+                    }
                     if let Some(position) = *pointer {
                         apply_drag(
                             &mut images,
@@ -552,7 +620,7 @@ fn edit_images(
                             snapping(modifiers),
                         );
                     }
-                    finish_drag(&images, &mut history, &mut selection);
+                    finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
                     match shortcut {
                         EditShortcut::Copy => {
                             let mut objects: Vec<_> = selection
@@ -600,7 +668,7 @@ fn edit_images(
 
     if !focused {
         modifiers.reset_all();
-        finish_drag(&images, &mut history, &mut selection);
+        finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
     }
     if let Some(position) = *pointer {
         apply_drag(
@@ -635,7 +703,7 @@ fn edit_images(
     });
     selection.hover_video_control(control.and_then(BoardControl::video));
     let icon = point.map_or(SystemCursorIcon::Default, |point| {
-        if control.is_some() && selection.drag.is_none() {
+        if selection.drag.is_none() && control.is_some() {
             SystemCursorIcon::Pointer
         } else {
             cursor_at(&images, &selection, point, scale)
@@ -745,9 +813,19 @@ fn delete_selection(
     }
 }
 
-fn finish_drag(images: &BoardImages, history: &mut ImageHistory, selection: &mut ImageSelection) {
-    let Some(Drag::Transform(drag)) = selection.drag.take() else {
-        return;
+fn finish_drag(
+    images: &BoardImages,
+    history: &mut ImageHistory,
+    selection: &mut ImageSelection,
+    shader_mouse: &mut MessageWriter<ShaderMouse>,
+) {
+    let drag = match selection.drag.take() {
+        Some(Drag::Transform(drag)) => drag,
+        Some(Drag::ShaderPreview(id)) => {
+            shader_mouse.write(ShaderMouse::Release(id));
+            return;
+        }
+        _ => return,
     };
     let changes: Vec<_> = drag
         .images
@@ -778,6 +856,7 @@ fn cursor_at(
             SystemCursorIcon::Pointer
         }
         Some(Drag::ModelOrbit { .. }) => SystemCursorIcon::Grabbing,
+        Some(Drag::ShaderPreview(_)) => SystemCursorIcon::Crosshair,
         Some(Drag::Transform(drag)) => match drag.kind {
             DragKind::Resize { corner, .. } => resize_cursor(corner),
             DragKind::Move => SystemCursorIcon::Default,
@@ -786,6 +865,13 @@ fn cursor_at(
             .bounds(images)
             .and_then(|bounds| corner_at(bounds, point, scale))
             .map(resize_cursor)
+            .or_else(|| {
+                panel_at(images, point).map(|(_, panel)| match panel {
+                    ShaderPanel::Editor => SystemCursorIcon::Text,
+                    ShaderPanel::Preview => SystemCursorIcon::Crosshair,
+                    ShaderPanel::Playback => SystemCursorIcon::Pointer,
+                })
+            })
             .or_else(|| model_viewport_at(images, point).map(|_| SystemCursorIcon::Grab))
             .unwrap_or(SystemCursorIcon::Default),
     }
@@ -800,9 +886,7 @@ fn begin_press(
     pointer: Vec2,
     scale: f32,
 ) {
-    let on_handle = selection
-        .bounds(images)
-        .is_some_and(|bounds| corner_at(bounds, point, scale).is_some());
+    let on_handle = selection.resize_handle_at(images, point, scale);
     if !on_handle && let Some(id) = model_viewport_at(images, point) {
         if !selection.images.contains(&id) {
             selection.images.clear();
@@ -885,7 +969,12 @@ fn apply_drag(
             return;
         }
         None
-        | Some(Drag::VideoPlayback(_) | Drag::ModelAnimation(..) | Drag::ModelOrbit { .. }) => {
+        | Some(
+            Drag::VideoPlayback(_)
+            | Drag::ModelAnimation(..)
+            | Drag::ModelOrbit { .. }
+            | Drag::ShaderPreview(_),
+        ) => {
             return;
         }
     };
@@ -1277,10 +1366,10 @@ pub(super) mod tests {
                 id,
                 playback: Default::default(),
                 orbit: Default::default(),
-                asset: Arc::new(ImageAsset {
+                content: crate::canvas::board_images::ImageContent::Media(Arc::new(ImageAsset {
                     path: "assets/img/test.png".into(),
                     pending: None,
-                }),
+                })),
                 geometry: ImageGeometry {
                     translation: Vec3::new(0.0, 0.0, depth),
                     size: Vec2::new(120.0, 80.0),
@@ -1288,6 +1377,151 @@ pub(super) mod tests {
             },
         );
         id
+    }
+
+    #[test]
+    fn adds_and_moves_a_shader_and_leaves_delete_to_the_focused_editor() {
+        let (mut app, window) = test_app(1.0);
+        let g = Key::Character("g".into());
+        key(
+            &mut app,
+            window,
+            KeyCode::KeyG,
+            g.clone(),
+            ButtonState::Pressed,
+        );
+        key(&mut app, window, KeyCode::KeyG, g, ButtonState::Released);
+        app.update();
+
+        let board = app.world().resource::<BoardImages>();
+        let shader = board.iter().next().unwrap();
+        assert!(shader.shader().is_some());
+        let id = shader.id;
+        let top = 300.0 - shader.geometry.rect().max.y;
+        point_at(&mut app, window, 400.0, top + 5.0);
+        click(&mut app, window, ButtonState::Pressed);
+        point_at(&mut app, window, 444.0, top + 30.0);
+        click(&mut app, window, ButtonState::Released);
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<BoardImages>()
+                .get(id)
+                .unwrap()
+                .geometry
+                .translation,
+            Vec3::new(44.0, -25.0, 0.0),
+        );
+
+        let editor = app.world_mut().spawn(ShaderEditor(id)).id();
+        app.insert_resource(InputFocus::from_entity(editor));
+        key(
+            &mut app,
+            window,
+            KeyCode::Delete,
+            Key::Delete,
+            ButtonState::Pressed,
+        );
+        app.update();
+        assert!(app.world().resource::<BoardImages>().get(id).is_some());
+    }
+
+    #[test]
+    fn undo_redo_edits_the_focused_shader_and_survives_recreating_the_editor() {
+        use bevy::{
+            asset::AssetPlugin,
+            text::{
+                EditableText, EditableTextSystems, TextEdit, TextPlugin,
+                load_font_assets_into_font_collection,
+            },
+            ui::widget::update_editable_text_styles,
+            window::RequestRedraw,
+        };
+
+        let (mut app, window) = test_app(1.0);
+        app.add_plugins((AssetPlugin::default(), TextPlugin))
+            .add_message::<RequestRedraw>()
+            .add_systems(
+                PostUpdate,
+                (
+                    update_editable_text_styles
+                        .after(load_font_assets_into_font_collection)
+                        .before(EditableTextSystems),
+                    crate::canvas::shader::save_source.after(EditableTextSystems),
+                ),
+            );
+        let g = Key::Character("g".into());
+        key(
+            &mut app,
+            window,
+            KeyCode::KeyG,
+            g.clone(),
+            ButtonState::Pressed,
+        );
+        key(&mut app, window, KeyCode::KeyG, g, ButtonState::Released);
+        app.update();
+
+        let shader = app.world().resource::<BoardImages>().iter().next().unwrap();
+        let (id, original) = (shader.id, Arc::clone(shader.shader().unwrap()));
+        let spawn_editor = |app: &mut App, source: &str| {
+            let editor = app
+                .world_mut()
+                .spawn((ShaderEditor(id), EditableText::new(source), Node::default()))
+                .id();
+            app.insert_resource(InputFocus::from_entity(editor));
+            app.update();
+            editor
+        };
+        let edit = |app: &mut App, editor: Entity, action: TextEdit| {
+            app.world_mut()
+                .get_mut::<EditableText>(editor)
+                .unwrap()
+                .queue_edit(action);
+            app.update();
+        };
+        let assert_source = |app: &App, editor, expected: &str| {
+            let world = app.world();
+            let shader = world.resource::<BoardImages>().get(id).unwrap();
+            assert_eq!(shader.shader().unwrap().as_ref(), expected);
+            assert!(world.get::<EditableText>(editor).unwrap().value() == expected);
+        };
+
+        let editor = spawn_editor(&mut app, &original);
+        edit(&mut app, editor, TextEdit::SelectAll);
+        let replacement = "void mainImage() { /* тест */ }";
+        edit(&mut app, editor, TextEdit::Insert(replacement.into()));
+        assert_source(&app, editor, replacement);
+
+        queue_history_key(&mut app, window, HistoryStep::Undo);
+        app.update();
+        assert_source(&app, editor, &original);
+        assert_eq!(
+            app.world()
+                .get::<EditableText>(editor)
+                .unwrap()
+                .editor()
+                .selected_text(),
+            Some(original.as_ref()),
+        );
+
+        queue_history_key(&mut app, window, HistoryStep::Redo);
+        app.update();
+        assert_source(&app, editor, replacement);
+        app.world_mut().despawn(editor);
+        let editor = spawn_editor(&mut app, replacement);
+
+        queue_history_key(&mut app, window, HistoryStep::Undo);
+        app.update();
+        assert_source(&app, editor, &original);
+        edit(&mut app, editor, TextEdit::Insert("// new edit".into()));
+        queue_history_key(&mut app, window, HistoryStep::Redo);
+        app.update();
+        assert_source(&app, editor, "// new edit");
+
+        app.world_mut().resource_mut::<InputFocus>().clear();
+        queue_history_key(&mut app, window, HistoryStep::Undo);
+        app.update();
+        assert!(app.world().resource::<BoardImages>().get(id).is_none());
     }
 
     fn geometry(world: &World, id: Uuid) -> ImageGeometry {
@@ -1474,7 +1708,9 @@ pub(super) mod tests {
             id: front,
             playback: Default::default(),
             orbit: Default::default(),
-            asset: PreparedImage::gif(test_gif(), 256).unwrap().into_asset(),
+            content: crate::canvas::board_images::ImageContent::Media(
+                PreparedImage::gif(test_gif(), 256).unwrap().into_asset(),
+            ),
             geometry: ImageGeometry {
                 translation: Vec3::new(40.0, -12.0, gif_depth),
                 size: Vec2::new(96.0, 48.0),
@@ -1507,7 +1743,7 @@ pub(super) mod tests {
             assert_ne!(id, source);
             let copy = board.get(id).unwrap();
             let source = board.get(source).unwrap();
-            assert!(Arc::ptr_eq(&copy.asset, &source.asset));
+            assert!(Arc::ptr_eq(copy.media().unwrap(), source.media().unwrap()));
             assert_eq!(copy.geometry.size, source.geometry.size);
             assert_eq!(copy.geometry.translation.truncate(), position);
         }

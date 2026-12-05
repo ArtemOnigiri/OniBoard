@@ -166,7 +166,7 @@ pub(super) fn model_viewport_at(board: &BoardImages, point: Vec2) -> Option<Uuid
         return None;
     }
     let item = board.at(point)?;
-    (is_model(&item.asset.path) && viewport_rect(item.geometry.rect()).contains(point))
+    (is_model(&item.media()?.path) && viewport_rect(item.geometry.rect()).contains(point))
         .then_some(item.id)
 }
 
@@ -745,7 +745,7 @@ mod tests {
             .resource_mut::<BoardImages>()
             .insert(ImageSnapshot {
                 id,
-                asset,
+                content: super::super::board_images::ImageContent::Media(asset),
                 playback: Default::default(),
                 orbit: Default::default(),
                 geometry: ImageGeometry {

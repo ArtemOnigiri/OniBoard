@@ -30,7 +30,9 @@ pub(super) use gif::{GifAnimation, read_gif_bytes};
 
 use super::{
     CanvasCamera,
-    board_images::{BoardImages, ImageAsset, ImageGeometry, ImageLayers, ImageSnapshot},
+    board_images::{
+        BoardImages, ImageAsset, ImageContent, ImageGeometry, ImageLayers, ImageSnapshot,
+    },
     history::{ImageEdit, ImageHistory},
     image_editing::EditImages,
     model::{MODEL_DISPLAY_SIZE, MODELS, ModelFile, model_extension, read_model},
@@ -498,7 +500,7 @@ impl PreparedPlacement {
         let position = center + cursor.clamp(-max_offset, max_offset) * scale;
         let snapshot = ImageSnapshot {
             id: Uuid::new_v4(),
-            asset: self.image.into_asset(),
+            content: ImageContent::Media(self.image.into_asset()),
             playback: Default::default(),
             orbit: Default::default(),
             geometry: ImageGeometry {

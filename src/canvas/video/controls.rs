@@ -124,7 +124,7 @@ pub(in crate::canvas) fn control_at(
     let (item, control) = board
         .query(search)
         .into_iter()
-        .filter(|item| super::is_video(&item.asset.path))
+        .filter(|item| item.is_video())
         .filter_map(|item| {
             let layout = ControlLayout::new(item.geometry.rect(), scale, viewport_bottom);
             let control = if layout.speaker.contains(point) {
@@ -317,7 +317,7 @@ pub(in crate::canvas) fn play_distance(x: f32, y: f32) -> f32 {
     (7.0 - x).max((y - 12.0).abs() - (19.0 - x) * 0.55)
 }
 
-fn pause_distance(x: f32, y: f32) -> f32 {
+pub(in crate::canvas) fn pause_distance(x: f32, y: f32) -> f32 {
     let horizontal = (x - 8.5).abs().min((x - 15.5).abs()) - 2.0;
     horizontal.max((y - 12.0).abs() - 6.5)
 }
