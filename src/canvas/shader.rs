@@ -42,10 +42,13 @@ use editor::EditorSurface;
 use preview::{Preview, Program};
 pub(super) use text_history::{ShaderHistory, ShaderHistoryStep, save_source};
 
-const HEADER_SHARE: f32 = 1.0 / 16.0;
-const FRAME_COLOR: Color = Color::srgb_u8(52, 53, 58);
-/// The playback icon's share of the header height.
+/// The header's share of the item height. A model's header matches a shader's.
+pub(super) const HEADER_SHARE: f32 = 1.0 / 16.0;
+pub(super) const FRAME_COLOR: Color = Color::srgb_u8(52, 53, 58);
+/// The header icons' share of the header height.
 const ICON_SHARE: f32 = 0.85;
+/// The code toggle icon's opacity while the code is hidden.
+const HIDDEN_CODE_ICON_ALPHA: f32 = 0.45;
 
 pub(super) struct ShaderItemPlugin;
 
@@ -99,8 +102,8 @@ pub(super) struct ShaderEditor(pub Uuid);
 #[derive(Component)]
 struct ShaderView {
     editor: EditorSurface,
-    /// Header, preview and playback icon sprites.
-    panels: [Entity; 3],
+    /// Header, preview, playback icon and code toggle icon sprites.
+    panels: [Entity; 4],
     /// The source last compiled. Edits compile when the editor loses focus or on
     /// Cmd+Enter (Ctrl+Enter), not while typing.
     source: Arc<str>,
@@ -156,6 +159,7 @@ pub(super) struct ShaderPlayback(pub Uuid);
 struct PlaybackIcons {
     play: Handle<Image>,
     pause: Handle<Image>,
+    code: Handle<Image>,
 }
 
 impl FromWorld for PlaybackIcons {
@@ -164,8 +168,30 @@ impl FromWorld for PlaybackIcons {
         Self {
             play: images.add(control_icon(play_distance)),
             pause: images.add(control_icon(pause_distance)),
+            code: images.add(control_icon(code_distance)),
         }
     }
+}
+
+/// A `</>` sign in the 24-point icon space of [`control_icon`].
+fn code_distance(x: f32, y: f32) -> f32 {
+    let point = Vec2::new(x, y);
+    let segment = |a: Vec2, b: Vec2| {
+        let along = b - a;
+        let t = ((point - a).dot(along) / along.length_squared()).clamp(0.0, 1.0);
+        point.distance(a + along * t)
+    };
+    [
+        (Vec2::new(8.0, 7.0), Vec2::new(3.0, 12.0)),
+        (Vec2::new(3.0, 12.0), Vec2::new(8.0, 17.0)),
+        (Vec2::new(16.0, 7.0), Vec2::new(21.0, 12.0)),
+        (Vec2::new(21.0, 12.0), Vec2::new(16.0, 17.0)),
+        (Vec2::new(14.0, 5.0), Vec2::new(10.0, 19.0)),
+    ]
+    .into_iter()
+    .map(|(a, b)| segment(a, b))
+    .fold(f32::INFINITY, f32::min)
+        - 1.25
 }
 
 #[derive(Message)]
@@ -220,6 +246,7 @@ pub(super) fn add_shader(
         },
         playback: default(),
         orbit: default(),
+        code_hidden: false,
     };
     let id = item.id;
     board.insert(item.clone());
@@ -232,11 +259,18 @@ pub(super) enum ShaderPanel {
     Editor,
     Preview,
     Playback,
+    CodeToggle,
 }
 
-fn panel_rects(geometry: ImageGeometry) -> [Rect; 3] {
+/// Header, editor and preview rects. With the code hidden the item is only the preview's half
+/// (see [`BoardImages::toggle_shader_code`]), so the editor is empty and the preview fills it.
+fn panel_rects(geometry: ImageGeometry, code_hidden: bool) -> [Rect; 3] {
     let bounds = geometry.rect();
-    let divider = bounds.center().x;
+    let divider = if code_hidden {
+        bounds.min.x
+    } else {
+        bounds.center().x
+    };
     let seam = bounds.max.y - bounds.height() * HEADER_SHARE;
     [
         Rect::from_corners(Vec2::new(bounds.min.x, seam), bounds.max),
@@ -256,13 +290,25 @@ fn playback_rect(header: Rect) -> Rect {
     )
 }
 
+/// The code show/hide button, left of the play/pause button.
+fn code_toggle_rect(header: Rect) -> Rect {
+    let playback = playback_rect(header);
+    Rect::from_corners(
+        Vec2::new(playback.min.x - header.height(), header.min.y),
+        Vec2::new(playback.min.x, header.max.y),
+    )
+}
+
 pub(super) fn panel_at(board: &BoardImages, point: Vec2) -> Option<(Uuid, ShaderPanel)> {
     let item = board.at(point)?;
     item.shader()?;
-    let [header, editor, preview] = panel_rects(item.geometry);
+    let code_hidden = item.code_hidden;
+    let [header, editor, preview] = panel_rects(item.geometry, code_hidden);
     if playback_rect(header).contains(point) {
         Some((item.id, ShaderPanel::Playback))
-    } else if editor.contains(point) {
+    } else if code_toggle_rect(header).contains(point) {
+        Some((item.id, ShaderPanel::CodeToggle))
+    } else if !code_hidden && editor.contains(point) {
         Some((item.id, ShaderPanel::Editor))
     } else if preview.contains(point) {
         Some((item.id, ShaderPanel::Preview))
@@ -278,7 +324,7 @@ pub(super) fn editor_scroll(
     scale_factor: f32,
 ) -> Vec2 {
     let delta = -Vec2::new(scroll.x, scroll.y);
-    let height_pixels = panel_rects(geometry)[1].height() / (scale / scale_factor);
+    let height_pixels = panel_rects(geometry, false)[1].height() / (scale / scale_factor);
     let editor_scale = editor::EditorScale::new(height_pixels);
     match scroll.unit {
         MouseScrollUnit::Line => {
@@ -306,6 +352,7 @@ fn spawn_views(
             Sprite::from_color(FRAME_COLOR, Vec2::ONE),
             Sprite::from_image(preview.target.clone()),
             Sprite::from_image(icons.play.clone()),
+            Sprite::from_image(icons.code.clone()),
         ]
         .map(|sprite| {
             commands
@@ -350,7 +397,7 @@ fn despawn_editor(
 fn sync_views(
     board: Res<BoardImages>,
     window: Single<&Window, With<PrimaryWindow>>,
-    focus: Res<InputFocus>,
+    mut focus: ResMut<InputFocus>,
     editors: Query<(), With<ShaderEditor>>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut input: MessageReader<ShaderMouse>,
@@ -374,24 +421,32 @@ fn sync_views(
         let Some(source) = item.shader() else {
             continue;
         };
+        let code_hidden = item.code_hidden;
+        // Hiding the code also takes the keyboard away from its editor.
+        if code_hidden && focus.get() == Some(view.editor.input) {
+            focus.clear();
+        }
         if toggles.iter().filter(|&&id| id == item.id).count() % 2 == 1 {
             view.playing = !view.playing;
             // Time resumes where it stopped instead of jumping over the pause.
             view.last_frame = None;
         }
-        let [header_rect, _, preview_rect] = panel_rects(item.geometry);
+        let [header_rect, _, preview_rect] = panel_rects(item.geometry, code_hidden);
         let depth = item.geometry.translation.z;
         let step = if depth < 100.0 {
             0.001
         } else {
             depth.next_up() - depth
         };
-        let button = playback_rect(header_rect);
-        let icon_rect = Rect::from_center_size(button.center(), button.size() * ICON_SHARE);
+        let icon_rect =
+            |button: Rect| Rect::from_center_size(button.center(), button.size() * ICON_SHARE);
         // The preview sprite follows its on-screen part in `preview::sync_preview_targets`.
+        let playback_icon = icon_rect(playback_rect(header_rect));
+        let code_icon = icon_rect(code_toggle_rect(header_rect));
         let layout = [
             (view.panels[0], header_rect, depth),
-            (view.panels[2], icon_rect, depth + step),
+            (view.panels[2], playback_icon, depth + step),
+            (view.panels[3], code_icon, depth + step),
         ];
         for (panel, rect, z) in layout {
             if let Ok((mut transform, sprite)) = panels.get_mut(panel) {
@@ -410,6 +465,16 @@ fn sync_views(
             if sprite.image != *icon {
                 sprite.image = icon.clone();
             }
+        }
+        if let Ok((_, sprite)) = panels.get_mut(view.panels[3]) {
+            let alpha = if code_hidden {
+                HIDDEN_CODE_ICON_ALPHA
+            } else {
+                1.0
+            };
+            sprite
+                .map_unchanged(|sprite| &mut sprite.color)
+                .set_if_neq(Color::WHITE.with_alpha(alpha));
         }
         let resolution = preview.resolution;
         let coords = |point| (point - preview_rect.min) / preview_rect.size() * resolution;
@@ -570,4 +635,67 @@ fn uniforms(
     bytes[64..68].copy_from_slice(&offset.x.to_le_bytes());
     bytes[68..72].copy_from_slice(&offset.y.to_le_bytes());
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::history::{GeometryChange, HistoryStep};
+
+    fn preview_rect(board: &BoardImages, id: Uuid) -> Rect {
+        let item = board.get(id).unwrap();
+        panel_rects(item.geometry, item.code_hidden)[2]
+    }
+
+    fn assert_same_rect(left: Rect, right: Rect) {
+        assert!(
+            (left.min - right.min).abs().max_element() < 1e-3
+                && (left.max - right.max).abs().max_element() < 1e-3,
+            "{left:?} != {right:?}"
+        );
+    }
+
+    #[test]
+    fn hiding_the_code_keeps_the_preview_in_place() {
+        let mut board = BoardImages::default();
+        let mut layers = ImageLayers::default();
+        let mut history = ImageHistory::default();
+        let id = add_shader(
+            Vec2::new(30.0, -20.0),
+            Vec2::new(2000.0, 2000.0),
+            1.0,
+            &mut board,
+            &mut layers,
+            &mut history,
+        );
+        let shown = board.get(id).unwrap().geometry;
+        let preview = preview_rect(&board, id);
+
+        let (before, after) = board.toggle_shader_code(id).unwrap();
+        assert!(board.get(id).unwrap().code_hidden);
+        assert_eq!(before, shown);
+        assert_same_rect(board.get(id).unwrap().geometry.rect(), {
+            let full = shown.rect();
+            Rect::from_corners(Vec2::new(full.center().x, full.min.y), full.max)
+        });
+        assert_same_rect(preview_rect(&board, id), preview);
+        assert!(panel_at(&board, shown.rect().min + Vec2::splat(1.0)).is_none());
+
+        history.record(ImageEdit::ShaderCode(GeometryChange {
+            image: id,
+            before,
+            after,
+        }));
+        history.step(&mut board, HistoryStep::Undo);
+        assert!(!board.get(id).unwrap().code_hidden);
+        assert_eq!(board.get(id).unwrap().geometry, shown);
+        history.step(&mut board, HistoryStep::Redo);
+        assert!(board.get(id).unwrap().code_hidden);
+        assert_same_rect(preview_rect(&board, id), preview);
+
+        board.toggle_shader_code(id).unwrap();
+        assert!(!board.get(id).unwrap().code_hidden);
+        assert_same_rect(board.get(id).unwrap().geometry.rect(), shown.rect());
+        assert_same_rect(preview_rect(&board, id), preview);
+    }
 }

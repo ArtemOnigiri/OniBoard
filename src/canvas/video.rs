@@ -431,6 +431,7 @@ mod tests {
                 content: super::super::board_images::ImageContent::Media(video),
                 playback: Default::default(),
                 orbit: Default::default(),
+                code_hidden: false,
                 geometry: ImageGeometry {
                     translation: Vec3::ZERO,
                     size: Vec2::new(96.0, 54.0),

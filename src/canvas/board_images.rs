@@ -59,6 +59,8 @@ pub(super) struct ImageSnapshot {
     pub geometry: ImageGeometry,
     pub playback: VideoPlayback,
     pub orbit: ModelOrbit,
+    /// A shader whose code panel is hidden keeps only the preview half of its full width.
+    pub code_hidden: bool,
 }
 
 #[derive(Clone)]
@@ -152,6 +154,44 @@ impl BoardImages {
 
     pub(super) fn shader_history(&mut self, id: Uuid) -> &mut ShaderHistory {
         self.shader_histories.entry(id).or_default()
+    }
+
+    /// Hides or shows a shader's code panel. Hiding drops the left half of the item, showing
+    /// adds it back, so the preview keeps its size and place. Returns the geometry before and after.
+    pub(super) fn toggle_shader_code(
+        &mut self,
+        id: Uuid,
+    ) -> Option<(ImageGeometry, ImageGeometry)> {
+        let item = self.images.get(&id)?;
+        item.shader()?;
+        let before = item.geometry;
+        let width = before.size.x;
+        let after = if item.code_hidden {
+            ImageGeometry {
+                translation: before.translation - Vec3::X * width * 0.5,
+                size: Vec2::new(width * 2.0, before.size.y),
+            }
+        } else {
+            ImageGeometry {
+                translation: before.translation + Vec3::X * width * 0.25,
+                size: Vec2::new(width * 0.5, before.size.y),
+            }
+        };
+        if !after.is_valid() {
+            return None;
+        }
+        self.set_shader_code(id, after);
+        Some((before, after))
+    }
+
+    /// Flips a shader's code panel and moves the item to `geometry`, see [`Self::toggle_shader_code`].
+    pub(super) fn set_shader_code(&mut self, id: Uuid, geometry: ImageGeometry) {
+        let Some(item) = self.images.get_mut(&id) else {
+            return;
+        };
+        item.code_hidden = !item.code_hidden;
+        self.state_revision += 1;
+        self.set_geometry(id, geometry);
     }
 
     pub(super) fn at(&self, point: Vec2) -> Option<&ImageSnapshot> {
@@ -751,6 +791,7 @@ mod tests {
                     geometry,
                     playback: Default::default(),
                     orbit: Default::default(),
+                    code_hidden: false,
                     content: ImageContent::Media(Arc::new(ImageAsset {
                         path: id.to_string(),
                         pending: Some(Arc::new(Mutex::new(Some(ImagePixels::Static {

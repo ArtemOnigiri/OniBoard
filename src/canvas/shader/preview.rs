@@ -93,7 +93,7 @@ pub(super) fn sync_preview_targets(
         let Ok((sprite, transform, mut visibility)) = sprites.get_mut(view.panels[1]) else {
             continue;
         };
-        let pane = panel_rects(item.geometry)[2];
+        let pane = panel_rects(item.geometry, item.code_hidden)[2];
         let Some(viewport) = PaneViewport::new(pane, center, units_per_pixel, screen.as_vec2())
         else {
             preview.size = UVec2::ZERO;

@@ -249,7 +249,7 @@ pub(super) fn sync_editor_views(
         let Ok((mut sprite, transform, mut visibility)) = sprites.get_mut(surface.sprite) else {
             continue;
         };
-        let pane = panel_rects(item.geometry)[1];
+        let pane = panel_rects(item.geometry, item.code_hidden)[1];
         let viewport = PaneViewport::new(pane, center, units_per_pixel, screen.as_vec2());
         camera
             .reborrow()
@@ -381,6 +381,7 @@ mod tests {
             },
             playback: default(),
             orbit: default(),
+            code_hidden: false,
         });
         let item = world.spawn(ShaderItem { id }).id();
         app.update();

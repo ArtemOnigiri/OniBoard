@@ -503,6 +503,7 @@ impl PreparedPlacement {
             content: ImageContent::Media(self.image.into_asset()),
             playback: Default::default(),
             orbit: Default::default(),
+            code_hidden: false,
             geometry: ImageGeometry {
                 translation: position.extend(layers.next()),
                 size: display_size * scale,

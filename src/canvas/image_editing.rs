@@ -499,6 +499,16 @@ fn edit_images(
                                     ShaderPanel::Playback => {
                                         shader_playback.write(ShaderPlayback(id));
                                     }
+                                    ShaderPanel::CodeToggle => {
+                                        if let Some((before, after)) = images.toggle_shader_code(id)
+                                        {
+                                            history.record(ImageEdit::ShaderCode(GeometryChange {
+                                                image: id,
+                                                before,
+                                                after,
+                                            }));
+                                        }
+                                    }
                                     ShaderPanel::Editor => {}
                                 }
                                 continue;
@@ -876,7 +886,7 @@ fn cursor_at(
                 panel_at(images, point).map(|(_, panel)| match panel {
                     ShaderPanel::Editor => SystemCursorIcon::Text,
                     ShaderPanel::Preview => SystemCursorIcon::Crosshair,
-                    ShaderPanel::Playback => SystemCursorIcon::Pointer,
+                    ShaderPanel::Playback | ShaderPanel::CodeToggle => SystemCursorIcon::Pointer,
                 })
             })
             .or_else(|| model_viewport_at(images, point).map(|_| SystemCursorIcon::Grab))
@@ -1373,6 +1383,7 @@ pub(super) mod tests {
                 id,
                 playback: Default::default(),
                 orbit: Default::default(),
+                code_hidden: false,
                 content: crate::canvas::board_images::ImageContent::Media(Arc::new(ImageAsset {
                     path: "assets/img/test.png".into(),
                     pending: None,
@@ -1715,6 +1726,7 @@ pub(super) mod tests {
             id: front,
             playback: Default::default(),
             orbit: Default::default(),
+            code_hidden: false,
             content: crate::canvas::board_images::ImageContent::Media(
                 PreparedImage::gif(test_gif(), 256).unwrap().into_asset(),
             ),

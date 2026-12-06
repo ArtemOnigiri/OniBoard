@@ -17,6 +17,8 @@ pub(super) enum ImageEdit {
     Insert(Vec<ImageSnapshot>),
     Delete(Vec<ImageSnapshot>),
     Geometry(Vec<GeometryChange>),
+    /// A shader's code panel was hidden or shown, which also resized the item.
+    ShaderCode(GeometryChange),
 }
 
 pub(super) struct GeometryChange {
@@ -85,6 +87,13 @@ impl ImageEdit {
                     };
                     images.set_geometry(change.image, geometry);
                 }
+            }
+            (Self::ShaderCode(change), _) => {
+                let geometry = match step {
+                    HistoryStep::Undo => change.before,
+                    HistoryStep::Redo => change.after,
+                };
+                images.set_shader_code(change.image, geometry);
             }
         }
     }

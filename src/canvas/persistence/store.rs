@@ -120,6 +120,8 @@ pub(super) enum ItemContent {
     },
     Shader {
         source: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        code_hidden: bool,
     },
     /// A brush stroke: its simplified centre line as delta-encoded coordinate pairs in steps of
     /// `quantum` board units, drawn `thickness` thick before the item's own scaling.

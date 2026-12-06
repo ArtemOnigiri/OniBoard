@@ -220,7 +220,7 @@ fn load_board(
     let mut assets = HashMap::new();
     for item in &document.items {
         let content = match &item.content {
-            ItemContent::Shader { source } => ImageContent::Shader(Arc::from(source.as_str())),
+            ItemContent::Shader { source, .. } => ImageContent::Shader(Arc::from(source.as_str())),
             ItemContent::Stroke {
                 color,
                 thickness,
@@ -256,6 +256,13 @@ fn load_board(
                 ItemContent::Model { view, .. } => view.normalized(),
                 _ => Default::default(),
             },
+            code_hidden: matches!(
+                item.content,
+                ItemContent::Shader {
+                    code_hidden: true,
+                    ..
+                }
+            ),
             geometry: ImageGeometry {
                 translation: Vec3::new(item.x, item.y, layers.next()),
                 size: Vec2::new(item.width, item.height),
@@ -392,6 +399,7 @@ fn board_snapshot(board: &BoardImages) -> BoardSnapshot {
             content: match &object.content {
                 ImageContent::Shader(source) => ItemContent::Shader {
                     source: source.to_string(),
+                    code_hidden: object.code_hidden,
                 },
                 ImageContent::Drawing(stroke) => ItemContent::Stroke {
                     color: stroke.color(),
@@ -614,6 +622,7 @@ mod tests {
                 content: ImageContent::Media(PreparedImage::new(image).unwrap().into_asset()),
                 playback: Default::default(),
                 orbit: Default::default(),
+                code_hidden: false,
                 geometry: ImageGeometry {
                     translation: Vec3::new(0.0, 0.0, depth),
                     size: Vec2::new(120.0, 80.0),
@@ -643,6 +652,7 @@ mod tests {
                 geometry,
                 playback: default(),
                 orbit: default(),
+                code_hidden: false,
             });
         flush(&mut app, window);
         let edited = "void mainImage(out vec4 color, in vec2 pixel) {\n";
@@ -680,6 +690,7 @@ mod tests {
                 geometry,
                 playback: default(),
                 orbit: default(),
+                code_hidden: false,
             });
         flush(&mut app, window);
         drop(app);
@@ -793,6 +804,7 @@ mod tests {
                 geometry,
                 playback: Default::default(),
                 orbit: Default::default(),
+                code_hidden: false,
             });
         flush(&mut app, window);
         assert_eq!(fs::read(directory.0.join(&asset.path)).unwrap(), expected);
@@ -894,6 +906,7 @@ mod tests {
                 geometry,
                 playback: Default::default(),
                 orbit: view,
+                code_hidden: false,
             });
         flush(&mut app, window);
         drop(app);
@@ -933,6 +946,7 @@ mod tests {
                 content: ImageContent::Media(asset),
                 playback: Default::default(),
                 orbit: Default::default(),
+                code_hidden: false,
                 geometry: ImageGeometry {
                     translation: Vec3::ZERO,
                     size: Vec2::new(120.0, 60.0),

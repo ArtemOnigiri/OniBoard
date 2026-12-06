@@ -714,6 +714,7 @@ mod tests {
             },
             playback: default(),
             orbit: default(),
+            code_hidden: false,
         });
         let item = world.spawn(ShaderItem { id }).id();
         app.update();

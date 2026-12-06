@@ -142,6 +142,7 @@ impl Brush {
             content: ImageContent::Drawing(Arc::new(stroke)),
             playback: default(),
             orbit: default(),
+            code_hidden: false,
         };
         board.insert(item.clone());
         history.record(ImageEdit::Insert(vec![item]));

@@ -28,6 +28,7 @@ use super::{
     CanvasCamera,
     board_images::{BoardImages, SyncVisibleImages},
     images::BoardImage,
+    shader::{FRAME_COLOR, HEADER_SHARE},
 };
 use animation::{
     AnimationList, RigAnimations, control_animations, prepare_animations, sync_animation_lists,
@@ -41,13 +42,9 @@ pub(super) use source::{MODELS, ModelFile, is_model, model_extension, read_model
 
 /// The size of a newly imported model on screen, in logical pixels.
 pub(super) const MODEL_DISPLAY_SIZE: UVec2 = UVec2::new(640, 480);
-const MODEL_FRAME: Color = Color::srgb_u8(66, 66, 66);
+/// The header that moves the model around the board looks like a shader's.
+const MODEL_FRAME: Color = FRAME_COLOR;
 const MODEL_BACKGROUND: Color = Color::srgb_u8(44, 44, 44);
-/// The width of the frame that moves the model around the board, in board units, so that it
-/// zooms with the model.
-const FRAME_WIDTH: f32 = 96.0;
-/// Leave most of a small model to the viewport.
-const MAX_FRAME_SHARE: f32 = 0.25;
 const MAX_TARGET_EDGE: f32 = 2048.0;
 const FIELD_OF_VIEW: f32 = 0.6;
 const FIT_MARGIN: f32 = 1.1;
@@ -170,15 +167,15 @@ pub(super) fn model_viewport_at(board: &BoardImages, point: Vec2) -> Option<Uuid
         .then_some(item.id)
 }
 
-fn frame_width(size: Vec2) -> f32 {
-    FRAME_WIDTH.min(size.min_element() * MAX_FRAME_SHARE)
-}
-
+/// Everything below the header, which takes the same share of the height as a shader's.
 fn viewport_rect(body: Rect) -> Rect {
-    body.inflate(-frame_width(body.size()))
+    Rect::from_corners(
+        body.min,
+        Vec2::new(body.max.x, body.max.y - body.height() * HEADER_SHARE),
+    )
 }
 
-/// Shows a model on a board item. The item's sprite becomes the frame, and a child sprite shows
+/// Shows a model on a board item. The item's sprite shows as the header, and a child sprite shows
 /// what a dedicated 3D camera renders on its own render layer.
 #[derive(Component)]
 pub(super) struct ModelView {
@@ -497,7 +494,8 @@ fn sync_model_views(
         let Some(size) = sprite.custom_size else {
             continue;
         };
-        let viewport = viewport_rect(Rect::from_center_size(Vec2::ZERO, size)).size();
+        let viewport_area = viewport_rect(Rect::from_center_size(Vec2::ZERO, size));
+        let viewport = viewport_area.size();
         let view = &mut *view;
         let (center, radius) = match view.rig.as_ref().map(|rig| &rig.scene) {
             Some(SceneState::Ready { center, radius }) => (*center, *radius),
@@ -556,7 +554,7 @@ fn sync_model_views(
             };
             viewport_transform
                 .map_unchanged(|transform| &mut transform.translation)
-                .set_if_neq(Vec3::Z * step);
+                .set_if_neq(viewport_area.center().extend(step));
             viewport_sprite
                 .reborrow()
                 .map_unchanged(|sprite| &mut sprite.custom_size)
@@ -748,6 +746,7 @@ mod tests {
                 content: super::super::board_images::ImageContent::Media(asset),
                 playback: Default::default(),
                 orbit: Default::default(),
+                code_hidden: false,
                 geometry: ImageGeometry {
                     translation: Vec3::ZERO,
                     size: Vec2::new(400.0, 300.0),
@@ -789,12 +788,12 @@ mod tests {
         let board = app.world().resource::<BoardImages>();
         assert_eq!(board.get(id).unwrap().geometry.translation, Vec3::ZERO);
 
-        // The frame starts 200 points left of the center and is 75 points wide.
+        // The header starts 150 points above the center and is 18.75 points tall.
         drag(
             &mut app,
             window,
-            Vec2::new(205.0, 300.0),
-            Vec2::new(255.0, 300.0),
+            Vec2::new(400.0, 155.0),
+            Vec2::new(450.0, 155.0),
         );
         let board = app.world().resource::<BoardImages>();
         let moved = board.get(id).unwrap();
@@ -826,11 +825,9 @@ mod tests {
     }
 
     #[test]
-    fn frame_keeps_its_board_width_but_leaves_small_models_their_viewport() {
-        let body = Rect::from_center_size(Vec2::ZERO, Vec2::new(800.0, 600.0));
-        assert_eq!(viewport_rect(body).size(), Vec2::new(608.0, 408.0));
-        let small = Rect::from_center_size(Vec2::ZERO, Vec2::new(80.0, 40.0));
-        assert_eq!(viewport_rect(small).size(), Vec2::new(60.0, 20.0));
+    fn viewport_leaves_only_the_header_on_top() {
+        let body = Rect::from_center_size(Vec2::ZERO, Vec2::new(800.0, 640.0));
+        assert_eq!(viewport_rect(body), Rect::new(-400.0, -320.0, 400.0, 280.0));
     }
 
     #[test]
