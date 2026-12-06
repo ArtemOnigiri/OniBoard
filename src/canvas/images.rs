@@ -427,7 +427,12 @@ fn import_dropped_files(
     window: Single<(Entity, &Window), With<PrimaryWindow>>,
     camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
     worker: Option<ResMut<ImageImportWorker>>,
+    menu: Option<Res<super::settings_menu::SettingsMenu>>,
 ) {
+    if menu.is_some_and(|menu| menu.blocks_board_input()) {
+        drops.clear();
+        return;
+    }
     let (window_entity, window) = *window;
     let Some(mut worker) = worker else { return };
     // File-drop events carry no cursor coordinates, and the cursor may be stale during a drag.

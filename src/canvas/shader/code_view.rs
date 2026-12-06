@@ -14,6 +14,7 @@ use bevy::{
 };
 
 use super::{ShaderView, editor::BASE_FONT_PIXELS, editor::PADDING};
+use crate::canvas::fonts::code_font;
 
 /// Line height relative to the font size, shared by every text layer.
 pub(super) const LINE_HEIGHT: f32 = 1.2;
@@ -64,7 +65,7 @@ impl CodeLayers {
         root: Entity,
         input: impl Bundle,
     ) -> (Self, Entity) {
-        let font = TextFont::default().with_font_size(BASE_FONT_PIXELS);
+        let font = code_font(BASE_FONT_PIXELS);
         let text_layer = |node: Node| {
             (
                 node,
@@ -376,7 +377,7 @@ fn sync_spans(
                 .spawn((
                     TextSpan::new(text),
                     TextColor(color),
-                    TextFont::default().with_font_size(font_pixels),
+                    code_font(font_pixels),
                     LineHeight::RelativeToFont(LINE_HEIGHT),
                     // UI picking hits text spans on their own, past the parent's `Pickable`.
                     // Without this, clicks on glyphs never reach the input underneath.

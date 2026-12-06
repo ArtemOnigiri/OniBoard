@@ -266,13 +266,27 @@ fn use_brush(
     mut history: ResMut<ImageHistory>,
     focus: Option<Res<InputFocus>>,
     editors: Query<(), With<ShaderEditor>>,
+    menu: Option<Res<super::settings_menu::SettingsMenu>>,
+    search: Option<Res<super::voice_search::VoiceSearch>>,
 ) {
     let (window_entity, window) = *window;
+    if menu.is_some_and(|menu| menu.blocks_board_input()) {
+        events.clear();
+        brush.pointer = window.cursor_position();
+        brush.modifiers.reset_all();
+        brush.finish_stroke(&mut board, &mut layers, &mut history);
+        return;
+    }
     let (camera_transform, Projection::Orthographic(projection)) = *camera else {
         return;
     };
     let scale = projection.scale;
     let viewport = Rect::from_corners(Vec2::ZERO, window.size());
+    let over_search = |position| {
+        search
+            .as_ref()
+            .is_some_and(|panel| panel.covers(position, window.width()))
+    };
     let center = camera_transform.translation.truncate();
     let to_world = |position| center + screen_offset(position, viewport.size()) * scale;
     let typing = focus
@@ -300,7 +314,12 @@ fn use_brush(
                 brush.finish_stroke(&mut board, &mut layers, &mut history);
             }
             WindowEvent::MouseWheel(scroll)
-                if scroll.window == window_entity && brush.takes_wheel() =>
+                if scroll.window == window_entity
+                    && brush.takes_wheel()
+                    && !brush
+                        .pointer
+                        .or(window.cursor_position())
+                        .is_some_and(over_search) =>
             {
                 // Some systems turn a vertical wheel into a horizontal one while a modifier is held.
                 let delta = if scroll.y != 0.0 { scroll.y } else { scroll.x };
@@ -321,7 +340,7 @@ fn use_brush(
                             && let Some(position) = brush
                                 .pointer
                                 .or(window.cursor_position())
-                                .filter(|p| viewport.contains(*p))
+                                .filter(|p| viewport.contains(*p) && !over_search(*p))
                         {
                             brush.finish_stroke(&mut board, &mut layers, &mut history);
                             // Presses on the colour panel pick a colour instead of drawing.
@@ -415,13 +434,22 @@ fn show_brush(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut drawn: Local<Option<u64>>,
+    menu: Option<Res<super::settings_menu::SettingsMenu>>,
+    search: Option<Res<super::voice_search::VoiceSearch>>,
 ) {
     let (window_entity, window, cursor_options, cursor_icon) = &mut *window;
     let Projection::Orthographic(projection) = *camera else {
         return;
     };
+    let menu_open = menu.is_some_and(|menu| menu.blocks_board_input());
+    let over_search = brush.stroke.is_none()
+        && brush.pointer.is_some_and(|position| {
+            search.is_some_and(|panel| panel.covers(position, window.width()))
+        });
     let pointer = brush.pointer.filter(|&position| {
-        brush.active
+        !menu_open
+            && !over_search
+            && brush.active
             && window.focused
             && Rect::from_corners(Vec2::ZERO, window.size()).contains(position)
     });
@@ -429,9 +457,16 @@ fn show_brush(
     let on_panel = pointer
         .filter(|&position| brush.stroke.is_none() && panel_rect(window.size()).contains(position));
     // The circle replaces the pointer while the brush is on.
-    let show_pointer = !brush.active || on_panel.is_some();
+    let show_pointer = menu_open || over_search || !brush.active || on_panel.is_some();
     if cursor_options.visible != show_pointer {
         cursor_options.visible = show_pointer;
+    }
+    if over_search
+        && cursor_icon.and_then(|icon| icon.as_system()) != Some(&SystemCursorIcon::Default)
+    {
+        commands
+            .entity(*window_entity)
+            .insert(CursorIcon::from(SystemCursorIcon::Default));
     }
     if let Some(position) = on_panel {
         let icon = if swatch_at(window.size(), position).is_some() {

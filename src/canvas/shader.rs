@@ -60,6 +60,7 @@ impl Plugin for ShaderItemPlugin {
             .add_systems(
                 First,
                 input::drive_editor_pointer
+                    .after(super::settings_menu::SettingsInput)
                     .after(PickingSystems::Input)
                     .before(PickingSystems::PostInput),
             )

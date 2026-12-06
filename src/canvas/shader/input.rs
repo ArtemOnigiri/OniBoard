@@ -31,6 +31,8 @@ pub(super) fn drive_editor_pointer(
     views: Query<(&ShaderItem, &ShaderView)>,
     mut mouse: Query<(&PointerId, &mut PointerLocation)>,
     mut state: Local<EditorPointer>,
+    menu: Option<Res<crate::canvas::settings_menu::SettingsMenu>>,
+    search: Option<Res<crate::canvas::voice_search::VoiceSearch>>,
 ) {
     let (window_entity, window) = *window;
     let (camera, Projection::Orthographic(projection)) = *camera else {
@@ -42,11 +44,20 @@ pub(super) fn drive_editor_pointer(
         return;
     };
     let viewport = window.size();
+    let menu_open = menu.is_some_and(|menu| menu.blocks_board_input());
+    if menu_open {
+        state.capture = None;
+    }
     let map = |position: Vec2, capture: Option<Uuid>| {
         let point =
             camera.translation.truncate() + screen_offset(position, viewport) * projection.scale;
         let id = capture.or_else(|| {
-            if selection.resize_handle_at(&board, point, projection.scale) {
+            if menu_open
+                || search
+                    .as_ref()
+                    .is_some_and(|panel| panel.covers(position, viewport.x))
+                || selection.resize_handle_at(&board, point, projection.scale)
+            {
                 return None;
             }
             let (id, panel) = panel_at(&board, point)?;

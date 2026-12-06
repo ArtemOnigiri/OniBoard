@@ -79,7 +79,7 @@ pub(super) fn spawn_palette(commands: &mut Commands, camera: Entity) {
                 justify_content: JustifyContent::Center,
                 ..default()
             },
-            GlobalZIndex(i32::MAX - 1),
+            GlobalZIndex(i32::MAX - 2),
             UiTargetCamera(camera),
             Visibility::Hidden,
             Pickable::IGNORE,

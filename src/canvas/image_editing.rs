@@ -398,22 +398,42 @@ fn edit_images(
     mut paste_image: MessageWriter<PasteImage>,
     mut video_action: MessageWriter<VideoAction>,
     mut model_action: MessageWriter<ModelAction>,
-    (focus, editors, mut shader_mouse, mut shader_history, brush): (
+    (focus, editors, mut shader_mouse, mut shader_history, brush, menu, search): (
         Option<Res<InputFocus>>,
         Query<(), With<ShaderEditor>>,
         MessageWriter<ShaderMouse>,
         MessageWriter<ShaderHistoryStep>,
         Option<Res<Brush>>,
+        Option<Res<super::settings_menu::SettingsMenu>>,
+        Option<Res<super::voice_search::VoiceSearch>>,
     ),
     mut shader_playback: MessageWriter<ShaderPlayback>,
     animations: Res<ModelAnimations>,
     mut local: Local<EditorInput>,
 ) {
     let (window_entity, window, cursor_icon) = *window;
+    if menu.is_some_and(|menu| menu.blocks_board_input()) {
+        events.clear();
+        local.pointer = window.cursor_position();
+        local.modifiers.reset_all();
+        finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
+        selection.hover_video_control(None);
+        if cursor_icon.and_then(CursorIcon::as_system) != Some(&SystemCursorIcon::Default) {
+            commands
+                .entity(window_entity)
+                .insert(CursorIcon::from(SystemCursorIcon::Default));
+        }
+        return;
+    }
     let (camera_transform, Projection::Orthographic(projection)) = *camera else {
         return;
     };
     let viewport = Rect::from_corners(Vec2::ZERO, window.size());
+    let over_search = |position| {
+        search
+            .as_ref()
+            .is_some_and(|panel| panel.covers(position, window.width()))
+    };
     let scale = projection.scale;
     let focused = window.focused;
     let cursor_icon = cursor_icon.and_then(CursorIcon::as_system).copied();
@@ -446,7 +466,7 @@ fn edit_images(
                 if let Some(Drag::ShaderPreview(id)) = selection.drag {
                     shader_mouse.write(ShaderMouse::Move(id, point));
                 }
-                if focused && selection.drag.is_none() {
+                if focused && selection.drag.is_none() && !over_search(event.position) {
                     let control = board_control_at(
                         &images,
                         &animations,
@@ -481,7 +501,8 @@ fn edit_images(
                     ButtonState::Pressed => {
                         if focused
                             && !drawing
-                            && let Some(position) = pointer.filter(|p| viewport.contains(*p))
+                            && let Some(position) =
+                                pointer.filter(|p| viewport.contains(*p) && !over_search(*p))
                         {
                             finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
                             let point = to_world(position);
@@ -545,8 +566,8 @@ fn edit_images(
                         match &selection.drag {
                             Some(Drag::VideoPlayback(id))
                                 if focused
-                                    && let Some(position) =
-                                        pointer.filter(|p| viewport.contains(*p))
+                                    && let Some(position) = pointer
+                                        .filter(|p| viewport.contains(*p) && !over_search(*p))
                                     && let Some(BoardControl::Video(
                                         target,
                                         VideoControl::Playback,
@@ -565,8 +586,8 @@ fn edit_images(
                             // A press counts when it is released over the same button.
                             Some(Drag::ModelAnimation(id, index))
                                 if focused
-                                    && let Some(position) =
-                                        pointer.filter(|p| viewport.contains(*p))
+                                    && let Some(position) = pointer
+                                        .filter(|p| viewport.contains(*p) && !over_search(*p))
                                     && board_control_at(
                                         &images,
                                         &animations,
@@ -705,7 +726,7 @@ fn edit_images(
         video_action.write(slider.action());
     }
     let point = pointer
-        .filter(|p| focused && viewport.contains(*p))
+        .filter(|p| focused && viewport.contains(*p) && !over_search(*p))
         .map(to_world);
     let control = point.and_then(|point| {
         board_control_at(

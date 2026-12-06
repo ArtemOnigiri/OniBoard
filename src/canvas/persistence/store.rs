@@ -7,7 +7,7 @@ use std::{
 };
 
 use bevy::{prelude::Image, render::render_resource::TextureFormat};
-use image::{ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -289,6 +289,40 @@ impl BoardDirectory {
         }
         let (image, is_thumbnail) = self.read_display_image(asset, max_size)?;
         Ok(PreviewPixels::Static(render_texture(image), is_thumbnail))
+    }
+
+    pub(super) fn read_index_image(&self, asset: &str) -> Result<DynamicImage> {
+        let format = if original_name(asset)?.ends_with(".gif") {
+            ImageFormat::Gif
+        } else {
+            ImageFormat::Png
+        };
+        let path = self.root.join(asset);
+        require_file(&path)?;
+        // Decoding a GIF as a still image yields its first frame.
+        let reader = ImageReader::with_format(BufReader::new(File::open(path)?), format);
+        Ok(reader.decode()?)
+    }
+
+    pub(super) fn read_search_thumbnail(&self, asset: &str) -> Result<Image> {
+        const EDGE: u32 = 224;
+        let filename = original_name(asset)?;
+        let path = self.root.join(THUMBNAILS).join(filename);
+        // Saved board thumbnails can be much larger than the search panel needs.
+        let thumbnail = if !filename.ends_with(".gif") && file_exists(&path)? {
+            File::open(path).ok().and_then(|file| {
+                ImageReader::with_format(BufReader::new(file), ImageFormat::Png)
+                    .decode()
+                    .ok()
+            })
+        } else {
+            None
+        };
+        let pixels = match thumbnail {
+            Some(thumbnail) => thumbnail,
+            None => self.read_index_image(asset)?,
+        };
+        Ok(image_from_rgba(pixels.thumbnail(EDGE, EDGE).into_rgba8()))
     }
 
     pub(super) fn write_gif(&self, asset: &str, bytes: &[u8]) -> Result<()> {

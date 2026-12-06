@@ -1,5 +1,6 @@
 mod camera;
 mod detail;
+mod image_index;
 mod store;
 
 use std::{
@@ -21,6 +22,7 @@ use super::{
     image_editing::ImageSelection,
     images::{ImagePixels, PendingImage},
     model::is_model,
+    settings_menu::SettingsMenu,
     setup_canvas,
     video::is_video,
     window_waker,
@@ -33,6 +35,10 @@ use bevy::{
     winit::EventLoopProxyWrapper,
 };
 use directories::BaseDirs;
+use image_index::ImageIndexer;
+pub(super) use image_index::{
+    ImageDescriptions, RESULT_COUNT, SearchHit, SearchOutcome, search_images,
+};
 use store::{BoardDirectory, BoardDocument, BoardItem, ItemContent, Result};
 
 pub(super) struct BoardPersistencePlugin;
@@ -53,6 +59,7 @@ impl Plugin for BoardPersistencePlugin {
                 (
                     autosave_board.after(super::shader::save_source),
                     camera::track_camera,
+                    update_index_credentials,
                 ),
             );
     }
@@ -89,7 +96,7 @@ impl Default for BoardPath {
 }
 
 #[derive(Resource)]
-struct BoardStorage {
+pub(super) struct BoardStorage {
     root: PathBuf,
     jobs: Option<mpsc::Sender<BoardSnapshot>>,
     results: Mutex<mpsc::Receiver<Result<()>>>,
@@ -98,6 +105,7 @@ struct BoardStorage {
     saving: bool,
     dirty: bool,
     was_dragging: bool,
+    image_index: Option<ImageIndexer>,
 }
 
 struct BoardSnapshot {
@@ -106,13 +114,31 @@ struct BoardSnapshot {
 }
 
 impl BoardStorage {
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn start(
         directory: Arc<BoardDirectory>,
         mut saved: BoardDocument,
         observed_revision: (u64, u64),
-        wake: impl Fn() + Send + 'static,
+        wake: impl Fn() + Send + Sync + 'static,
+        index_images: bool,
     ) -> io::Result<Self> {
         let root = directory.root.clone();
+        let wake = Arc::new(wake);
+        let (image_index, mut index_updates) = if index_images {
+            let wake_index = Arc::clone(&wake);
+            match ImageIndexer::start(Arc::clone(&directory), &saved, move || wake_index()) {
+                Ok((index, updates)) => (Some(index), Some(updates)),
+                Err(error) => {
+                    warn!("Could not start OpenAI image indexing: {error}");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
         let (jobs, work) = mpsc::channel();
         let (results, responses) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -120,6 +146,11 @@ impl BoardStorage {
             .spawn(move || {
                 for snapshot in work {
                     let result = write_board(&directory, &mut saved, snapshot);
+                    if result.is_ok()
+                        && let Some(updates) = &mut index_updates
+                    {
+                        updates.document_saved(&saved);
+                    }
                     if results.send(result).is_err() {
                         break;
                     }
@@ -135,6 +166,7 @@ impl BoardStorage {
             saving: false,
             dirty: false,
             was_dragging: false,
+            image_index,
         })
     }
 
@@ -190,6 +222,7 @@ fn load_board(
     mut layers: ResMut<ImageLayers>,
     mut window: Query<&mut Window, With<PrimaryWindow>>,
     camera: Single<(&mut Transform, &mut Projection), With<CanvasCamera>>,
+    settings: Option<Res<SettingsMenu>>,
 ) {
     let max_size = device
         .as_ref()
@@ -301,12 +334,32 @@ fn load_board(
         document,
         board.save_revision(),
         window_waker(proxy.as_deref()),
+        settings.is_some(),
     ) {
-        Ok(storage) => commands.insert_resource(storage),
+        Ok(storage) => {
+            if let Some(index) = &storage.image_index {
+                commands.insert_resource(index.descriptions());
+            }
+            commands.insert_resource(storage);
+        }
         Err(error) => {
             error!("Could not start save worker: {error}");
             set_title(&mut window, "Board — autosave unavailable");
         }
+    }
+}
+
+fn update_index_credentials(
+    storage: Option<Res<BoardStorage>>,
+    settings: Option<Res<SettingsMenu>>,
+    mut observed_revision: Local<u64>,
+) {
+    if let (Some(storage), Some(settings)) = (storage, settings)
+        && let Some(index) = &storage.image_index
+        && *observed_revision != settings.key_revision()
+    {
+        *observed_revision = settings.key_revision();
+        index.credentials_changed();
     }
 }
 

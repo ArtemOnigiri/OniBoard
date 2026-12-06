@@ -16,7 +16,7 @@ use super::{
     BoardImages, CanvasCamera, ShaderEditor, ShaderItem, ShaderView, code_view::CodeLayers,
     panel_rects,
 };
-use crate::canvas::{SCREEN_TO_WORLD, screen_offset};
+use crate::canvas::{SCREEN_TO_WORLD, fonts::code_font, screen_offset};
 
 pub(super) const BASE_FONT_PIXELS: f32 = 12.0;
 const MAX_FONT_PIXELS: f32 = 256.0;
@@ -87,7 +87,7 @@ impl EditorSurface {
                 ShaderEditor(id),
                 TextInput,
                 editable,
-                TextFont::default().with_font_size(BASE_FONT_PIXELS),
+                code_font(BASE_FONT_PIXELS),
                 // The highlighted copy on top draws the glyphs; this one keeps caret and selection.
                 TextColor(Color::NONE),
                 TextLayout::new(Justify::Left, LineBreak::NoWrap),

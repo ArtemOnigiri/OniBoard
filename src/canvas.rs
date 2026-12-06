@@ -3,6 +3,7 @@ pub(crate) mod benchmark;
 mod board_images;
 mod clipboard;
 mod drawing;
+mod fonts;
 mod history;
 mod image_debug;
 mod image_editing;
@@ -11,8 +12,10 @@ mod model;
 mod persistence;
 mod quad_tree;
 mod rectangle_outline;
+mod settings_menu;
 mod shader;
 mod video;
+mod voice_search;
 
 use std::time::{Duration, Instant};
 
@@ -54,6 +57,7 @@ pub(crate) struct CanvasPlugin;
 
 impl Plugin for CanvasPlugin {
     fn build(&self, app: &mut App) {
+        fonts::install(app);
         embedded_asset!(app, "grid.wesl");
         embedded_asset!(app, "snap_guide.wesl");
         app.add_plugins((
@@ -71,6 +75,8 @@ impl Plugin for CanvasPlugin {
             model::ModelPlugin,
             shader::ShaderItemPlugin,
             drawing::DrawingPlugin,
+            settings_menu::SettingsMenuPlugin,
+            voice_search::VoiceSearchPlugin,
         ))
         .insert_resource(ClearColor(BACKGROUND))
         .add_systems(Startup, setup_canvas)
@@ -137,7 +143,18 @@ fn navigate_canvas(
     mut editors: Query<(&ShaderEditor, &mut EditableText)>,
     brush: Option<Res<Brush>>,
     mut gesture: Local<GestureTarget>,
+    menu: Option<Res<settings_menu::SettingsMenu>>,
+    search: Option<Res<voice_search::VoiceSearch>>,
+    mut flight: Option<ResMut<voice_search::CameraFlight>>,
 ) {
+    if menu.is_some_and(|menu| menu.blocks_board_input()) {
+        events.clear();
+        *gesture = GestureTarget::default();
+        if let Some(flight) = &mut flight {
+            flight.cancel();
+        }
+        return;
+    }
     let (window_entity, window) = *window;
     let (transform, projection) = camera.into_inner();
     let Some(mut projection) = projection.filter_map_unchanged(|projection| match projection {
@@ -153,8 +170,18 @@ fn navigate_canvas(
     // that displacement, and the window's Y axis points down while the world's points up.
     let cursor_offset = cursor_offset(window);
     let brush_takes_wheel = brush.is_some_and(|brush| brush.takes_wheel());
+    let over_search = search.is_some_and(|search| search.covers_cursor(window));
 
     for event in events.read() {
+        if !over_search
+            && let WindowEvent::MouseButtonInput(input) = event
+            && input.window == window_entity
+            && input.button == MouseButton::Left
+            && input.state.is_pressed()
+            && let Some(flight) = &mut flight
+        {
+            flight.cancel();
+        }
         if brush_takes_wheel && matches!(event, WindowEvent::MouseWheel(_)) {
             continue;
         }
@@ -164,6 +191,13 @@ fn navigate_canvas(
             _ => false,
         };
         if is_gesture {
+            if over_search {
+                *gesture = GestureTarget::default();
+                continue;
+            }
+            if let Some(flight) = &mut flight {
+                flight.cancel();
+            }
             // Gestures over the viewport of a selected model move its camera instead of the
             // board, so that navigating the board does not catch models passing under the cursor.
             let now = Instant::now();
@@ -253,7 +287,7 @@ fn cursor_offset(window: &Window) -> Vec2 {
     })
 }
 
-fn window_waker(proxy: Option<&EventLoopProxyWrapper>) -> impl Fn() + Send + use<> {
+fn window_waker(proxy: Option<&EventLoopProxyWrapper>) -> impl Fn() + Send + Sync + use<> {
     let proxy = proxy.map(|proxy| (**proxy).clone());
     move || {
         if let Some(proxy) = &proxy {
