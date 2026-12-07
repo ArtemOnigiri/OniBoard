@@ -1,7 +1,9 @@
+mod app_icon;
 mod canvas;
 
 use bevy::{prelude::*, window::WindowTheme, winit::WinitSettings};
 
+use app_icon::AppIconPlugin;
 use canvas::{CanvasPlugin, ModelSourcePlugin};
 
 fn main() -> AppExit {
@@ -24,6 +26,7 @@ fn main() -> AppExit {
             ..default()
         }))
         .insert_resource(WinitSettings::desktop_app())
+        .add_plugins(AppIconPlugin)
         .add_plugins(CanvasPlugin)
         .run()
 }
