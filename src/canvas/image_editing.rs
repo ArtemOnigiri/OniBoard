@@ -28,6 +28,7 @@ use super::{
         ShaderEditor, ShaderHistoryStep, ShaderMouse, ShaderPanel, ShaderPlayback, add_shader,
         panel_at,
     },
+    text::{TextEditor, TextTool},
     video::{VideoAction, VideoControl, control_at},
 };
 
@@ -107,6 +108,18 @@ pub(super) struct ImageSelection {
 impl ImageSelection {
     pub(super) fn contains(&self, id: Uuid) -> bool {
         self.images.contains(&id)
+    }
+
+    pub(super) fn images(&self) -> &[Uuid] {
+        &self.images
+    }
+
+    pub(super) fn select_only(&mut self, id: Uuid) {
+        self.images = vec![id];
+    }
+
+    pub(super) fn deselect(&mut self, id: Uuid) {
+        self.images.retain(|&selected| selected != id);
     }
 
     pub(super) fn resize_handle_at(&self, images: &BoardImages, point: Vec2, scale: f32) -> bool {
@@ -398,7 +411,7 @@ fn edit_images(
     mut paste_image: MessageWriter<PasteImage>,
     mut video_action: MessageWriter<VideoAction>,
     mut model_action: MessageWriter<ModelAction>,
-    (focus, editors, mut shader_mouse, mut shader_history, brush, menu, search): (
+    (focus, editors, mut shader_mouse, mut shader_history, brush, menu, search, text): (
         Option<Res<InputFocus>>,
         Query<(), With<ShaderEditor>>,
         MessageWriter<ShaderMouse>,
@@ -406,6 +419,7 @@ fn edit_images(
         Option<Res<Brush>>,
         Option<Res<super::settings_menu::SettingsMenu>>,
         Option<Res<super::voice_search::VoiceSearch>>,
+        (Option<Res<TextTool>>, Query<(), With<TextEditor>>),
     ),
     mut shader_playback: MessageWriter<ShaderPlayback>,
     animations: Res<ModelAnimations>,
@@ -448,9 +462,20 @@ fn edit_images(
         })
     };
     let EditorInput { pointer, modifiers } = &mut *local;
-    let shader_editor = focus
-        .and_then(|focus| focus.get())
-        .filter(|&entity| editors.contains(entity));
+    let focused_entity = focus.as_deref().and_then(InputFocus::get);
+    let shader_editor = focused_entity.filter(|&entity| editors.contains(entity));
+    let (text, text_editors) = text;
+    // A focused text block takes the keyboard, including the editing shortcuts.
+    let typing_text = focused_entity.is_some_and(|entity| text_editors.contains(entity));
+    let typing = shader_editor.is_some() || typing_text;
+    // The text block being edited and the colour panel for text take presses over them.
+    let text_takes = |position: Vec2, images: &BoardImages, selection: &ImageSelection| {
+        let point = to_world(position);
+        text.as_ref().is_some_and(|text| {
+            let on_handle = selection.resize_handle_at(images, point, scale);
+            text.takes_press(images, viewport.size(), position, point, on_handle)
+        })
+    };
     // The brush takes the left button while it is on.
     let drawing = brush.is_some_and(|brush| brush.is_active());
 
@@ -503,6 +528,7 @@ fn edit_images(
                             && !drawing
                             && let Some(position) =
                                 pointer.filter(|p| viewport.contains(*p) && !over_search(*p))
+                            && !text_takes(position, &images, &selection)
                         {
                             finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
                             let point = to_world(position);
@@ -612,7 +638,7 @@ fn edit_images(
                 if event.key_code == KeyCode::Space {
                     if event.state == ButtonState::Pressed
                         && !event.repeat
-                        && shader_editor.is_none()
+                        && !typing
                         && modifiers.get_pressed().next().is_none()
                     {
                         for &id in &selection.images {
@@ -625,7 +651,7 @@ fn edit_images(
                 }
                 // G adds a shader item in the middle of the view.
                 if event.key_code == KeyCode::KeyG
-                    && shader_editor.is_none()
+                    && !typing
                     && modifiers.get_pressed().next().is_none()
                 {
                     if event.state == ButtonState::Pressed && !event.repeat {
@@ -647,6 +673,9 @@ fn edit_images(
                         if let EditShortcut::History(step) = shortcut {
                             shader_history.write(ShaderHistoryStep { editor, step });
                         }
+                        continue;
+                    }
+                    if typing_text {
                         continue;
                     }
                     if let Some(position) = *pointer {
@@ -739,8 +768,20 @@ fn edit_images(
         )
     });
     selection.hover_video_control(control.and_then(BoardControl::video));
+    let text_icon = pointer
+        .filter(|p| {
+            focused && viewport.contains(*p) && !over_search(*p) && selection.drag.is_none()
+        })
+        .and_then(|position| {
+            let point = to_world(position);
+            let on_handle = selection.resize_handle_at(&images, point, scale);
+            text.as_ref()?
+                .cursor(&images, viewport.size(), position, point, on_handle)
+        });
     let icon = point.map_or(SystemCursorIcon::Default, |point| {
-        if selection.drag.is_none() && control.is_some() {
+        if let Some(icon) = text_icon {
+            icon
+        } else if selection.drag.is_none() && control.is_some() {
             SystemCursorIcon::Pointer
         } else {
             cursor_at(&images, &selection, point, scale)

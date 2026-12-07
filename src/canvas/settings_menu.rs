@@ -155,6 +155,7 @@ fn read_menu_input(
     mut focus: ResMut<InputFocus>,
     mut clipboard: ResMut<Clipboard>,
     mut modifiers: Local<ButtonInput<KeyCode>>,
+    text_editors: Query<(), With<super::text::TextEditor>>,
 ) {
     let (window_entity, window) = *window;
     // Consume board input for the whole frame when closing, including the release of a UI button.
@@ -180,7 +181,11 @@ fn read_menu_input(
                 if !window.focused || !key.state.is_pressed() {
                     continue;
                 }
-                if key.key_code == KeyCode::Escape && !key.repeat {
+                // Escape in a text block only ends its editing.
+                let editing_text = focus
+                    .get()
+                    .is_some_and(|entity| text_editors.contains(entity));
+                if key.key_code == KeyCode::Escape && !key.repeat && !(editing_text && !menu.open) {
                     menu.blocks_board_input = true;
                     if menu.open {
                         menu.close();

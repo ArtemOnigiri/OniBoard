@@ -11,7 +11,7 @@ use std::{
 };
 
 use bevy::{
-    camera::{RenderTarget, primitives::Aabb, visibility::RenderLayers},
+    camera::{RenderTarget, SubCameraView, primitives::Aabb, visibility::RenderLayers},
     gltf::{Gltf, GltfLoaderSettings},
     prelude::*,
     render::{
@@ -45,7 +45,14 @@ pub(super) const MODEL_DISPLAY_SIZE: UVec2 = UVec2::new(640, 480);
 /// The header that moves the model around the board looks like a shader's.
 const MODEL_FRAME: Color = FRAME_COLOR;
 const MODEL_BACKGROUND: Color = Color::srgb_u8(44, 44, 44);
-const MAX_TARGET_EDGE: f32 = 2048.0;
+/// The longest edge of a model's render target, within the GPU's default texture limit.
+const MAX_TARGET_EDGE: f32 = 8192.0;
+/// The longest edge of the whole image a model's camera renders a part of. Offsets into it stay
+/// exact in `f32`.
+const MAX_FULL_EDGE: f32 = 16_777_216.0;
+/// The share of the screen rendered beyond each of its edges, so that panning a zoomed-in model
+/// does not render it again on every frame.
+const CROP_MARGIN: f32 = 0.125;
 const FIELD_OF_VIEW: f32 = 0.6;
 const FIT_MARGIN: f32 = 1.1;
 const ORBIT_SPEED: f32 = 0.008;
@@ -203,7 +210,7 @@ struct ModelRig {
     light: Entity,
     viewport: Entity,
     target: Handle<Image>,
-    target_size: UVec2,
+    crop: ModelCrop,
     gltf: Handle<Gltf>,
     scene: SceneState,
     /// Set once the scene is ready.
@@ -218,6 +225,34 @@ fn keep_rendering(render_until: &mut Instant, now: Instant, changed: bool) -> bo
         *render_until = now + SETTLE_TIME;
     }
     now < *render_until
+}
+
+/// The part of the model's whole image that its camera renders into the target. The whole image
+/// has the viewport's size at screen density; once it outgrows the screen, only a screen-sized
+/// window around the visible part of it is rendered.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct ModelCrop {
+    full: UVec2,
+    /// In pixels of the whole image, from its top left corner.
+    rect: URect,
+}
+
+impl ModelCrop {
+    const EMPTY: Self = Self {
+        full: UVec2::ONE,
+        rect: URect {
+            min: UVec2::ZERO,
+            max: UVec2::ONE,
+        },
+    };
+
+    fn sub_view(&self) -> Option<SubCameraView> {
+        (self.rect.min != UVec2::ZERO || self.rect.max != self.full).then(|| SubCameraView {
+            full_size: self.full,
+            offset: self.rect.min.as_vec2(),
+            size: self.rect.size(),
+        })
+    }
 }
 
 enum SceneState {
@@ -288,8 +323,8 @@ fn start_model_views(
 
         let layer = layers.take();
         let layers = RenderLayers::layer(layer);
-        let target_size = UVec2::ONE;
-        let target = textures.add(render_target(target_size));
+        let crop = ModelCrop::EMPTY;
+        let target = textures.add(render_target(crop.rect.size()));
         let camera = commands
             .spawn((
                 Camera3d::default(),
@@ -346,7 +381,7 @@ fn start_model_views(
             light,
             viewport,
             target,
-            target_size,
+            crop,
             gltf,
             scene: SceneState::Loading,
             animation: None,
@@ -450,7 +485,7 @@ fn frame_models(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_model_views(
     window: Single<&Window, With<PrimaryWindow>>,
-    canvas: Single<&Projection, With<CanvasCamera>>,
+    canvas: Single<(&Transform, &Projection), With<CanvasCamera>>,
     mut actions: MessageReader<ModelAction>,
     mut redraw: MessageWriter<RequestRedraw>,
     compiling: Res<PipelinesCompiling>,
@@ -458,7 +493,14 @@ fn sync_model_views(
     mut board: ResMut<BoardImages>,
     mut textures: ResMut<Assets<Image>>,
     mut views: Query<(&BoardImage, &Transform, &Sprite, &mut ModelView)>,
-    mut viewports: Query<(&mut Transform, &mut Sprite), (With<ModelViewport>, Without<BoardImage>)>,
+    mut viewports: Query<
+        (&mut Transform, &mut Sprite),
+        (
+            With<ModelViewport>,
+            Without<BoardImage>,
+            Without<CanvasCamera>,
+        ),
+    >,
     mut cameras: Query<
         (
             &mut Camera,
@@ -479,13 +521,17 @@ fn sync_model_views(
             Without<BoardImage>,
             Without<ModelViewport>,
             Without<Projection>,
+            Without<CanvasCamera>,
         ),
     >,
 ) {
-    let Projection::Orthographic(canvas) = *canvas else {
+    let (canvas_transform, Projection::Orthographic(canvas)) = *canvas else {
         return;
     };
     let scale = canvas.scale;
+    let screen_size = window.size() * scale;
+    let screen = (window.visible && screen_size.min_element() > 0.0 && screen_size.is_finite())
+        .then(|| Rect::from_center_size(canvas_transform.translation.truncate(), screen_size));
     let actions: Vec<_> = actions.read().collect();
     let now = Instant::now();
     let compiling = compiling.0.load(Ordering::Relaxed);
@@ -552,24 +598,71 @@ fn sync_model_views(
             } else {
                 depth.next_up() - depth
             };
+            let full = full_size(viewport, scale, window.scale_factor());
+            let per_unit = full.as_vec2() / viewport;
+            if let Some(screen) = screen
+                && per_unit.is_finite()
+            {
+                // The screen in pixels of the whole image, from its top left corner.
+                let top_left = transform.translation.truncate()
+                    + Vec2::new(viewport_area.min.x, viewport_area.max.y);
+                let visible = Rect {
+                    min: Vec2::new(screen.min.x - top_left.x, top_left.y - screen.max.y),
+                    max: Vec2::new(screen.max.x - top_left.x, top_left.y - screen.min.y),
+                };
+                let visible = Rect {
+                    min: visible.min * per_unit,
+                    max: visible.max * per_unit,
+                };
+                let window_size = (visible.size() * (1.0 + 2.0 * CROP_MARGIN))
+                    .ceil()
+                    .clamp(Vec2::ONE, Vec2::splat(MAX_TARGET_EDGE))
+                    .as_uvec2();
+                let previous = (rig.crop.full == full).then_some(rig.crop.rect);
+                let crop = ModelCrop {
+                    full,
+                    rect: crop_rect(full, visible, window_size, previous),
+                };
+                if crop != rig.crop {
+                    let resized = crop.rect.size() != rig.crop.rect.size();
+                    rig.crop = crop;
+                    if resized {
+                        rig.target = textures.add(render_target(crop.rect.size()));
+                        viewport_sprite.image = rig.target.clone();
+                    }
+                    if let Ok((mut camera, _, _, mut target)) = cameras.get_mut(rig.camera) {
+                        camera.sub_camera_view = crop.sub_view();
+                        if resized {
+                            *target = RenderTarget::Image(rig.target.clone().into());
+                        }
+                    }
+                    changed = true;
+                }
+            }
+
+            // The sprite covers only the rendered part of the viewport.
+            let crop = rig.crop;
+            let per_unit = crop.full.as_vec2() / viewport;
+            let (crop_size, crop_center) = if per_unit.is_finite() {
+                let size = crop.rect.size().as_vec2() / per_unit;
+                let offset = crop.rect.min.as_vec2() / per_unit + size * 0.5;
+                (
+                    size,
+                    Vec2::new(
+                        viewport_area.min.x + offset.x,
+                        viewport_area.max.y - offset.y,
+                    ),
+                )
+            } else {
+                (viewport, viewport_area.center())
+            };
             viewport_transform
                 .map_unchanged(|transform| &mut transform.translation)
-                .set_if_neq(viewport_area.center().extend(step));
+                .set_if_neq(crop_center.extend(step));
             viewport_sprite
                 .reborrow()
                 .map_unchanged(|sprite| &mut sprite.custom_size)
-                .set_if_neq(Some(viewport));
-
-            let target_size = target_size(viewport, scale, window.scale_factor());
-            if target_size != rig.target_size {
-                rig.target_size = target_size;
-                rig.target = textures.add(render_target(target_size));
-                viewport_sprite.image = rig.target.clone();
-                if let Ok((_, _, _, mut target)) = cameras.get_mut(rig.camera) {
-                    *target = RenderTarget::Image(rig.target.clone().into());
-                }
-                changed = true;
-            }
+                .set_if_neq(Some(crop_size));
         }
 
         let rotation = orbit.rotation();
@@ -619,20 +712,63 @@ fn half_view_angle(aspect: f32) -> f32 {
     }
 }
 
-/// The render target resolution for a viewport, quantized to half octaves of zoom so that
-/// pinching the board does not reallocate the texture every frame.
-fn target_size(viewport: Vec2, scale: f32, scale_factor: f32) -> UVec2 {
+/// The resolution of a viewport's whole image at screen density, quantized to half octaves of
+/// zoom so that pinching the board does not reallocate the texture every frame.
+fn full_size(viewport: Vec2, scale: f32, scale_factor: f32) -> UVec2 {
     let density = (scale_factor / scale).max(f32::MIN_POSITIVE);
     let density = ((density.log2() * 2.0).ceil() * 0.5).exp2();
     let mut size = viewport * density;
     let longest = size.max_element();
-    if longest > MAX_TARGET_EDGE {
-        size *= MAX_TARGET_EDGE / longest;
+    if longest > MAX_FULL_EDGE {
+        size *= MAX_FULL_EDGE / longest;
     }
     if !size.is_finite() {
         return UVec2::ONE;
     }
     size.round().max(Vec2::ONE).as_uvec2()
+}
+
+/// The part of the whole image to render: all of it while it fits in `window`, otherwise a
+/// `window`-sized part around the `visible` one. The previous part stays while it still covers
+/// the visible one, so panning renders the model again only now and then.
+fn crop_rect(full: UVec2, visible: Rect, window: UVec2, previous: Option<URect>) -> URect {
+    let (x0, x1) = crop_axis(
+        full.x,
+        (visible.min.x, visible.max.x),
+        window.x,
+        previous.map(|rect| (rect.min.x, rect.max.x)),
+    );
+    let (y0, y1) = crop_axis(
+        full.y,
+        (visible.min.y, visible.max.y),
+        window.y,
+        previous.map(|rect| (rect.min.y, rect.max.y)),
+    );
+    URect::new(x0, y0, x1, y1)
+}
+
+fn crop_axis(
+    full: u32,
+    visible: (f32, f32),
+    window: u32,
+    previous: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if full <= window {
+        return (0, full);
+    }
+    let low = visible.0.clamp(0.0, full as f32);
+    let high = visible.1.clamp(low, full as f32);
+    if let Some((start, end)) = previous
+        && end - start == window
+        && start as f32 <= low
+        && high <= end as f32
+    {
+        return (start, end);
+    }
+    let start = ((low + high - window as f32) * 0.5)
+        .round()
+        .clamp(0.0, (full - window) as f32) as u32;
+    (start, start + window)
 }
 
 #[cfg(test)]
@@ -831,15 +967,45 @@ mod tests {
     }
 
     #[test]
-    fn render_target_follows_screen_density_in_half_octaves() {
+    fn whole_image_follows_screen_density_in_half_octaves() {
         let viewport = Vec2::new(400.0, 200.0);
-        assert_eq!(target_size(viewport, 1.0, 2.0), UVec2::new(800, 400));
+        assert_eq!(full_size(viewport, 1.0, 2.0), UVec2::new(800, 400));
         assert_eq!(
-            target_size(viewport, 0.9, 2.0),
-            target_size(viewport, 0.75, 2.0)
+            full_size(viewport, 0.9, 2.0),
+            full_size(viewport, 0.75, 2.0)
         );
-        assert_eq!(target_size(viewport, 0.01, 1.0), UVec2::new(2048, 1024));
-        assert_eq!(target_size(viewport, 1000.0, 1.0), UVec2::ONE);
+        assert_eq!(full_size(viewport, 0.01, 1.0), UVec2::new(51200, 25600));
+        assert_eq!(full_size(viewport, 1000.0, 1.0), UVec2::ONE);
+    }
+
+    #[test]
+    fn renders_the_whole_image_while_it_fits_and_the_visible_part_once_zoomed_in() {
+        let full = UVec2::new(800, 400);
+        let visible = Rect::new(-100.0, -50.0, 900.0, 450.0);
+        let whole = URect::new(0, 0, 800, 400);
+        assert_eq!(crop_rect(full, visible, UVec2::new(1200, 600), None), whole);
+
+        let full = UVec2::new(10_000, 5_000);
+        let visible = Rect::new(4_000.0, 2_000.0, 5_000.0, 2_500.0);
+        let window = UVec2::new(1_250, 625);
+        let crop = crop_rect(full, visible, window, None);
+        assert_eq!(crop, URect::new(3_875, 1_938, 5_125, 2_563));
+
+        // A small pan stays inside the rendered part.
+        let panned = Rect::new(4_100.0, 2_050.0, 5_100.0, 2_550.0);
+        assert_eq!(crop_rect(full, panned, window, Some(crop)), crop);
+        // A longer one moves it.
+        let panned = Rect::new(4_500.0, 2_050.0, 5_500.0, 2_550.0);
+        assert_eq!(
+            crop_rect(full, panned, window, Some(crop)),
+            URect::new(4_375, 1_938, 5_625, 2_563)
+        );
+        // The rendered part stays inside the image at its edges.
+        let corner = Rect::new(-500.0, 4_800.0, 500.0, 5_300.0);
+        assert_eq!(
+            crop_rect(full, corner, window, None),
+            URect::new(0, 4_375, 1_250, 5_000)
+        );
     }
 
     #[test]

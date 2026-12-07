@@ -69,6 +69,11 @@ impl BoardDocument {
                     model_name(asset)?;
                 }
                 ItemContent::Shader { .. } => {}
+                ItemContent::Text { font_size, .. } => {
+                    if !font_size.is_finite() || *font_size <= 0.0 {
+                        return Err(invalid(format!("invalid text {}", item.id)).into());
+                    }
+                }
                 ItemContent::Stroke {
                     thickness,
                     quantum,
@@ -132,6 +137,14 @@ pub(super) enum ItemContent {
         quantum: f32,
         #[serde(with = "number_list")]
         points: Vec<i32>,
+    },
+    /// A text block. Its font size is in board units at the item's stored size; the text keeps
+    /// its own line breaks and is not wrapped.
+    Text {
+        text: String,
+        #[serde(with = "hex_color")]
+        color: [u8; 4],
+        font_size: f32,
     },
 }
 

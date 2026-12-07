@@ -1,13 +1,14 @@
-//! The colour panel at the bottom of the window while the brush is on. Its layout is fixed, so
-//! the brush tells presses on it from strokes by geometry alone.
+//! The colour panel at the bottom of the window while the brush is on or text is being coloured.
+//! Its layout is fixed, so presses on it are told from strokes and board presses by geometry alone.
 
-use bevy::{prelude::*, window::PrimaryWindow};
+use bevy::{input_focus::AcquireFocus, prelude::*, window::PrimaryWindow};
 
 use super::Brush;
+use crate::canvas::text::TextTool;
 
 /// Six hue families, a light tint above a deeper tone of each: neutrals, reds, warm yellows and
 /// oranges, greens, blues and violets.
-pub(super) const PALETTE: [[u8; 4]; SWATCHES] = [
+pub(in crate::canvas) const PALETTE: [[u8; 4]; SWATCHES] = [
     [245, 243, 238, 255], // chalk
     [255, 138, 128, 255], // coral
     [255, 209, 102, 255], // honey
@@ -46,7 +47,7 @@ const SELECTED_RING: Color = Color::srgb(0.96, 0.96, 0.94);
 const HOVER_RING: Color = Color::srgba(1.0, 1.0, 1.0, 0.35);
 
 /// The panel's area in window coordinates.
-pub(super) fn panel_rect(window: Vec2) -> Rect {
+pub(in crate::canvas) fn panel_rect(window: Vec2) -> Rect {
     Rect::from_center_size(
         Vec2::new(window.x * 0.5, window.y - MARGIN - PANEL_SIZE.y * 0.5),
         PANEL_SIZE,
@@ -54,7 +55,7 @@ pub(super) fn panel_rect(window: Vec2) -> Rect {
 }
 
 /// The swatch under `point`, counting half of each gap towards its neighbours.
-pub(super) fn swatch_at(window: Vec2, point: Vec2) -> Option<usize> {
+pub(in crate::canvas) fn swatch_at(window: Vec2, point: Vec2) -> Option<usize> {
     let local = point - panel_rect(window).min - PADDING;
     let cell = ((local + GAP * 0.5) / (SWATCH + GAP)).floor();
     let inside = cell.cmpge(Vec2::ZERO).all() && cell.x < COLUMNS as f32 && cell.y < ROWS as f32;
@@ -100,8 +101,9 @@ pub(super) fn spawn_palette(commands: &mut Commands, camera: Entity) {
                     },
                     BackgroundColor(PANEL_COLOR),
                     BorderColor::all(PANEL_BORDER_COLOR),
-                    Pickable::IGNORE,
                 ))
+                // Presses on the panel keep the keyboard on the text block being coloured.
+                .observe(|mut press: On<AcquireFocus>| press.propagate(false))
                 .with_children(|panel| {
                     for row in 0..ROWS {
                         panel
@@ -143,27 +145,36 @@ pub(super) fn spawn_palette(commands: &mut Commands, camera: Entity) {
         });
 }
 
-/// Shows the panel while the brush is on and rings the current colour and the hovered one.
+/// Shows the panel while the brush is on or text is being coloured, and rings the current
+/// colour and the hovered one.
 pub(super) fn show_palette(
     window: Single<&Window, With<PrimaryWindow>>,
     brush: Res<Brush>,
+    text: Option<Res<TextTool>>,
     mut panel: Single<&mut Visibility, With<PalettePanel>>,
     mut swatches: Query<(&Swatch, &mut Outline)>,
 ) {
-    panel.set_if_neq(if brush.active {
+    let text_color = text.and_then(|text| text.palette());
+    let shown = brush.active || text_color.is_some();
+    panel.set_if_neq(if shown {
         Visibility::Inherited
     } else {
         Visibility::Hidden
     });
-    if !brush.active {
+    if !shown {
         return;
     }
+    let current = if brush.active {
+        Some(brush.color)
+    } else {
+        text_color.flatten()
+    };
     let hovered = brush
         .pointer
         .filter(|_| brush.stroke.is_none() && window.focused)
         .and_then(|pointer| swatch_at(window.size(), pointer));
     for (swatch, mut outline) in &mut swatches {
-        let color = if PALETTE[swatch.0] == brush.color {
+        let color = if Some(PALETTE[swatch.0]) == current {
             SELECTED_RING
         } else if hovered == Some(swatch.0) {
             HOVER_RING

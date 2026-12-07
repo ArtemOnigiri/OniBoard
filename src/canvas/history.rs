@@ -19,6 +19,9 @@ pub(super) enum ImageEdit {
     Geometry(Vec<GeometryChange>),
     /// A shader's code panel was hidden or shown, which also resized the item.
     ShaderCode(GeometryChange),
+    /// Items whose content changed, such as a text block's text or colour, as they were
+    /// before and after.
+    Replace(Vec<(ImageSnapshot, ImageSnapshot)>),
 }
 
 pub(super) struct GeometryChange {
@@ -94,6 +97,14 @@ impl ImageEdit {
                     HistoryStep::Redo => change.after,
                 };
                 images.set_shader_code(change.image, geometry);
+            }
+            (Self::Replace(changes), _) => {
+                for (before, after) in changes {
+                    images.insert(match step {
+                        HistoryStep::Undo => before.clone(),
+                        HistoryStep::Redo => after.clone(),
+                    });
+                }
             }
         }
     }

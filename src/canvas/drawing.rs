@@ -1,6 +1,8 @@
-//! The brush: B switches to the brush and V back to the pointer, the brush draws strokes onto the
-//! board, Alt (Option) with the scroll wheel changes its size and a panel at the bottom of the
-//! window picks its colour.
+//! The brush: B switches to the brush and V (or T, which adds a text block) back to the pointer,
+//! the brush draws strokes onto the board, Alt (Option) with the scroll wheel changes its size and
+//! a panel at the bottom of the window picks its colour.
+//!
+//! The same colour panel colours text blocks while one is edited or selected.
 
 mod palette;
 mod stroke;
@@ -19,7 +21,8 @@ use bevy::{
 };
 use uuid::Uuid;
 
-use palette::{DEFAULT_COLOR, PALETTE, panel_rect, swatch_at};
+use palette::DEFAULT_COLOR;
+pub(super) use palette::{PALETTE, panel_rect, swatch_at};
 pub(super) use stroke::Stroke;
 
 use super::{
@@ -31,6 +34,7 @@ use super::{
     images::IMAGE_CACHE_KEEP_ALIVE,
     navigate_canvas, screen_offset, setup_canvas,
     shader::ShaderEditor,
+    text::{TextEditor, UpdateTextTool},
 };
 
 /// Brush sizes are line thicknesses in screen points: a stroke is as thick on screen as the
@@ -68,7 +72,8 @@ impl Plugin for DrawingPlugin {
                 Update,
                 (
                     use_brush.in_set(UseBrush).before(navigate_canvas),
-                    (show_brush, palette::show_palette).after(navigate_canvas),
+                    (show_brush, palette::show_palette.after(UpdateTextTool))
+                        .after(navigate_canvas),
                     sync_strokes.after(SyncVisibleImages),
                 ),
             );
@@ -265,7 +270,7 @@ fn use_brush(
     mut layers: ResMut<ImageLayers>,
     mut history: ResMut<ImageHistory>,
     focus: Option<Res<InputFocus>>,
-    editors: Query<(), With<ShaderEditor>>,
+    editors: Query<(), Or<(With<ShaderEditor>, With<TextEditor>)>>,
     menu: Option<Res<super::settings_menu::SettingsMenu>>,
     search: Option<Res<super::voice_search::VoiceSearch>>,
 ) {
@@ -392,7 +397,7 @@ fn use_brush(
                 }
                 let active = match key {
                     KeyCode::KeyB => true,
-                    KeyCode::KeyV => false,
+                    KeyCode::KeyV | KeyCode::KeyT => false,
                     _ => continue,
                 };
                 if active != brush.active {

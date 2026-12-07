@@ -14,6 +14,7 @@ mod quad_tree;
 mod rectangle_outline;
 mod settings_menu;
 mod shader;
+mod text;
 mod video;
 mod voice_search;
 
@@ -75,6 +76,7 @@ impl Plugin for CanvasPlugin {
             model::ModelPlugin,
             shader::ShaderItemPlugin,
             drawing::DrawingPlugin,
+            text::TextPlugin,
             settings_menu::SettingsMenuPlugin,
             voice_search::VoiceSearchPlugin,
         ))

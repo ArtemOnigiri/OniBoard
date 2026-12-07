@@ -24,6 +24,7 @@ use super::{
     navigate_canvas,
     quad_tree::{Bounds, QuadTree},
     shader::{ShaderHistory, ShaderItem},
+    text::{TextBlock, TextItem},
     video::{VideoClip, VideoPlayback, VideoPlayer, control_reach, controls_bounds, is_video},
 };
 
@@ -68,20 +69,28 @@ pub(super) enum ImageContent {
     Media(Arc<ImageAsset>),
     Shader(Arc<str>),
     Drawing(Arc<Stroke>),
+    Text(Arc<TextBlock>),
 }
 
 impl ImageSnapshot {
     pub(super) fn media(&self) -> Option<&Arc<ImageAsset>> {
         match &self.content {
             ImageContent::Media(asset) => Some(asset),
-            ImageContent::Shader(_) | ImageContent::Drawing(_) => None,
+            ImageContent::Shader(_) | ImageContent::Drawing(_) | ImageContent::Text(_) => None,
+        }
+    }
+
+    pub(super) fn text(&self) -> Option<&Arc<TextBlock>> {
+        match &self.content {
+            ImageContent::Text(block) => Some(block),
+            _ => None,
         }
     }
 
     pub(super) fn shader(&self) -> Option<&Arc<str>> {
         match &self.content {
             ImageContent::Shader(source) => Some(source),
-            ImageContent::Media(_) | ImageContent::Drawing(_) => None,
+            ImageContent::Media(_) | ImageContent::Drawing(_) | ImageContent::Text(_) => None,
         }
     }
 
@@ -451,6 +460,7 @@ fn sync_visible_images(
     mut sprites: Query<(Entity, &BoardImage, &mut Transform, &mut Sprite), Without<CanvasCamera>>,
     shaders: Query<(Entity, &ShaderItem)>,
     strokes: Query<(Entity, &StrokeItem)>,
+    texts: Query<(Entity, &TextItem)>,
     loader: Option<Res<PreviewLoader>>,
     selection: Option<Res<ImageSelection>>,
     animations: Option<Res<ModelAnimations>>,
@@ -519,7 +529,8 @@ fn sync_visible_images(
     let items = shaders
         .iter()
         .map(|(entity, shader)| (entity, shader.id))
-        .chain(strokes.iter().map(|(entity, stroke)| (entity, stroke.id)));
+        .chain(strokes.iter().map(|(entity, stroke)| (entity, stroke.id)))
+        .chain(texts.iter().map(|(entity, text)| (entity, text.id)));
     for (entity, id) in items {
         if !entering.remove(&id) {
             commands.entity(entity).despawn();
@@ -592,6 +603,10 @@ fn sync_visible_images(
             }
             ImageContent::Drawing(_) => {
                 commands.spawn(StrokeItem { id: image.id });
+                continue;
+            }
+            ImageContent::Text(_) => {
+                commands.spawn(TextItem { id: image.id });
                 continue;
             }
         };

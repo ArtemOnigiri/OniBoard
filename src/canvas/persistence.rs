@@ -24,6 +24,7 @@ use super::{
     model::is_model,
     settings_menu::SettingsMenu,
     setup_canvas,
+    text::TextBlock,
     video::is_video,
     window_waker,
 };
@@ -266,6 +267,16 @@ fn load_board(
                     continue;
                 }
             },
+            ItemContent::Text {
+                text,
+                color,
+                font_size,
+            } => ImageContent::Text(Arc::new(TextBlock {
+                text: Arc::from(text.as_str()),
+                color: *color,
+                font_size: *font_size,
+                size: Vec2::new(item.width, item.height),
+            })),
             ItemContent::Image { asset }
             | ItemContent::Video { asset, .. }
             | ItemContent::Model { asset, .. } => {
@@ -459,6 +470,11 @@ fn board_snapshot(board: &BoardImages) -> BoardSnapshot {
                     thickness: stroke.width(),
                     quantum: stroke.quantum(),
                     points: stroke.encode(),
+                },
+                ImageContent::Text(block) => ItemContent::Text {
+                    text: block.text.to_string(),
+                    color: block.color,
+                    font_size: block.font_size_at(object.geometry),
                 },
                 ImageContent::Media(asset) if is_video(&asset.path) => ItemContent::Video {
                     asset: asset.path.clone(),

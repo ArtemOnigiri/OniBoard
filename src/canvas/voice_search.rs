@@ -147,7 +147,7 @@ fn read_voice_input(
     mut events: MessageReader<WindowEvent>,
     settings: Res<SettingsMenu>,
     focus: Res<InputFocus>,
-    editors: Query<(), With<ShaderEditor>>,
+    editors: Query<(), Or<(With<ShaderEditor>, With<super::text::TextEditor>)>>,
     storage: Option<Res<BoardStorage>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
     board: Res<BoardImages>,
