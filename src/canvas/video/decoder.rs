@@ -1,10 +1,11 @@
 use std::{
+    env,
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, Thread},
@@ -23,6 +24,49 @@ const VIDEO_CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts
 const MAX_VIDEO_EDGE: u32 = 1280;
 
 pub(in crate::canvas) const VIDEOS: &str = "assets/video";
+
+// Apps opened from Finder or the Dock get only /usr/bin:/bin:/usr/sbin:/sbin in PATH,
+// so FFmpeg installed by Homebrew or MacPorts is looked up in their directories too.
+#[cfg(target_os = "macos")]
+const MEDIA_TOOL_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+#[cfg(not(target_os = "macos"))]
+const MEDIA_TOOL_DIRS: &[&str] = &[];
+
+#[derive(Clone, Copy)]
+enum MediaTool {
+    Ffmpeg,
+    Ffprobe,
+}
+
+impl MediaTool {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ffmpeg => "ffmpeg",
+            Self::Ffprobe => "ffprobe",
+        }
+    }
+
+    fn command(self) -> Command {
+        static FFMPEG: OnceLock<PathBuf> = OnceLock::new();
+        static FFPROBE: OnceLock<PathBuf> = OnceLock::new();
+        let path = match self {
+            Self::Ffmpeg => &FFMPEG,
+            Self::Ffprobe => &FFPROBE,
+        };
+        Command::new(path.get_or_init(|| self.find()))
+    }
+
+    // Falls back to the bare name, so a missing tool still fails with "not found".
+    fn find(self) -> PathBuf {
+        let file_name = format!("{}{}", self.name(), env::consts::EXE_SUFFIX);
+        let search_path = env::var_os("PATH").unwrap_or_default();
+        env::split_paths(&search_path)
+            .chain(MEDIA_TOOL_DIRS.iter().map(PathBuf::from))
+            .map(|directory| directory.join(&file_name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from(self.name()))
+    }
+}
 
 pub(in crate::canvas) fn video_extension(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
@@ -234,7 +278,7 @@ struct VideoInformation {
 }
 
 fn probe(path: &Path) -> io::Result<VideoInformation> {
-    let mut command = Command::new("ffprobe");
+    let mut command = MediaTool::Ffprobe.command();
     command
         .args([
             "-v",
@@ -320,7 +364,7 @@ fn checked_output(mut command: Command, name: &str) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn ffmpeg_input(path: &Path, position: f64) -> Command {
-    let mut command = Command::new("ffmpeg");
+    let mut command = MediaTool::Ffmpeg.command();
     command
         .args([
             "-v",
@@ -479,8 +523,9 @@ fn wait_until(start: Instant, elapsed: f64, stopping: &AtomicBool) {
 
 #[cfg(test)]
 pub(in crate::canvas) fn write_test_video(path: &Path) -> bool {
-    for binary in ["ffmpeg", "ffprobe"] {
-        if Command::new(binary)
+    for tool in [MediaTool::Ffmpeg, MediaTool::Ffprobe] {
+        if tool
+            .command()
             .arg("-version")
             .output()
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
@@ -488,7 +533,7 @@ pub(in crate::canvas) fn write_test_video(path: &Path) -> bool {
             return false;
         }
     }
-    let mut command = Command::new("ffmpeg");
+    let mut command = MediaTool::Ffmpeg.command();
     command
         .args([
             "-v",
