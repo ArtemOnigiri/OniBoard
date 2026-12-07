@@ -17,6 +17,7 @@ use super::super::images::{
 };
 use super::super::model::{MODELS, ModelFile, ModelOrbit, is_model, model_extension};
 use super::super::video::{VIDEOS, VideoClip, VideoPlayback, VideoPreview, video_extension};
+use super::super::youtube::YouTubeLink;
 
 const FORMAT_VERSION: u32 = 1;
 const MANIFEST: &str = "board.json";
@@ -61,6 +62,21 @@ impl BoardDocument {
             match &item.content {
                 ItemContent::Image { asset } => {
                     original_name(asset)?;
+                }
+                ItemContent::YouTube {
+                    asset,
+                    video,
+                    start,
+                    ..
+                } => {
+                    original_name(asset)?;
+                    let link = YouTubeLink {
+                        id: video.clone(),
+                        start: start.clone(),
+                    };
+                    if !link.is_valid() {
+                        return Err(invalid(format!("invalid YouTube video {}", item.id)).into());
+                    }
                 }
                 ItemContent::Video { asset, .. } => {
                     video_name(asset)?;
@@ -122,6 +138,15 @@ pub(super) enum ItemContent {
         asset: String,
         #[serde(default, skip_serializing_if = "ModelOrbit::is_default")]
         view: ModelOrbit,
+    },
+    /// A YouTube video: its preview image, its title and the video it links to.
+    #[serde(rename = "youtube")]
+    YouTube {
+        asset: String,
+        video: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<String>,
+        title: String,
     },
     Shader {
         source: String,

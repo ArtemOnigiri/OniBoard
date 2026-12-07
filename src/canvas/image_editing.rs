@@ -30,6 +30,7 @@ use super::{
     },
     text::{TextEditor, TextTool},
     video::{VideoAction, VideoControl, control_at},
+    youtube,
 };
 
 mod snapping;
@@ -62,6 +63,8 @@ const SNAP_TOLERANCE: f32 = 6.0;
 const MARQUEE_FILL_OPACITY: f32 = 0.18;
 const MIN_SELECTION_LONG_EDGE: f32 = 16.0;
 const PASTE_OFFSET: Vec2 = Vec2::new(24.0, -24.0);
+/// How far, in screen points, the pointer may move between a press and its release for a click.
+const CLICK_SLOP: f32 = 4.0;
 const SHIFT_KEYS: [KeyCode; 2] = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
 
 pub(super) struct ImageEditingPlugin;
@@ -396,6 +399,8 @@ enum DragKind {
 struct EditorInput {
     pointer: Option<Vec2>,
     modifiers: ButtonInput<KeyCode>,
+    /// Where a press on the board started, while the pointer stays near it.
+    click: Option<Vec2>,
 }
 
 fn edit_images(
@@ -461,7 +466,11 @@ fn edit_images(
             tolerance: SNAP_TOLERANCE * scale,
         })
     };
-    let EditorInput { pointer, modifiers } = &mut *local;
+    let EditorInput {
+        pointer,
+        modifiers,
+        click,
+    } = &mut *local;
     let focused_entity = focus.as_deref().and_then(InputFocus::get);
     let shader_editor = focused_entity.filter(|&entity| editors.contains(entity));
     let (text, text_editors) = text;
@@ -483,6 +492,9 @@ fn edit_images(
         match event {
             WindowEvent::CursorMoved(event) if event.window == window_entity => {
                 *pointer = Some(event.position);
+                if click.is_some_and(|start| start.distance(event.position) > CLICK_SLOP) {
+                    *click = None;
+                }
                 if let Some(Drag::ModelOrbit { id, pointer }) = &mut selection.drag {
                     model_action.write(ModelAction::Orbit(*id, event.position - *pointer));
                     *pointer = event.position;
@@ -524,6 +536,7 @@ fn edit_images(
             {
                 match event.state {
                     ButtonState::Pressed => {
+                        *click = None;
                         if focused
                             && !drawing
                             && let Some(position) =
@@ -575,12 +588,29 @@ fn edit_images(
                                     selection.drag = Some(Drag::ModelAnimation(id, index));
                                 }
                                 None => {
+                                    *click = Some(position);
                                     begin_press(&images, &mut selection, point, position, scale)
                                 }
                             }
                         }
                     }
                     ButtonState::Released => {
+                        // A click on a YouTube card's button, without moving the card, opens the video.
+                        let video = click
+                            .take()
+                            .filter(|_| {
+                                focused
+                                    && matches!(
+                                        &selection.drag,
+                                        Some(Drag::Transform(ImageDrag {
+                                            kind: DragKind::Move,
+                                            ..
+                                        }))
+                                    )
+                                    && !modifiers.any_pressed(SHORTCUT_MODIFIERS)
+                                    && !modifiers.any_pressed(SHIFT_KEYS)
+                            })
+                            .and_then(|start| youtube::button_at(&images, to_world(start)));
                         if let Some(position) = *pointer {
                             apply_drag(
                                 &mut images,
@@ -631,6 +661,9 @@ fn edit_images(
                             _ => {}
                         }
                         finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
+                        if let Some(link) = video {
+                            youtube::open_in_browser(&link);
+                        }
                     }
                 }
             }
@@ -952,6 +985,7 @@ fn cursor_at(
                 })
             })
             .or_else(|| model_viewport_at(images, point).map(|_| SystemCursorIcon::Grab))
+            .or_else(|| youtube::button_at(images, point).map(|_| SystemCursorIcon::Pointer))
             .unwrap_or(SystemCursorIcon::Default),
     }
 }

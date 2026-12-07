@@ -17,6 +17,7 @@ mod shader;
 mod text;
 mod video;
 mod voice_search;
+mod youtube;
 
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,7 @@ impl Plugin for CanvasPlugin {
         fonts::install(app);
         embedded_asset!(app, "grid.wesl");
         embedded_asset!(app, "snap_guide.wesl");
+        embedded_asset!(app, "youtube_card.wesl");
         app.add_plugins((
             Material2dPlugin::<GridMaterial>::default(),
             Material2dPlugin::<SnapGuideMaterial>::default(),
@@ -79,6 +81,7 @@ impl Plugin for CanvasPlugin {
             text::TextPlugin,
             settings_menu::SettingsMenuPlugin,
             voice_search::VoiceSearchPlugin,
+            youtube::YouTubePlugin,
         ))
         .insert_resource(ClearColor(BACKGROUND))
         .add_systems(Startup, setup_canvas)

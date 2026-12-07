@@ -259,9 +259,9 @@ fn draw(
         };
         let size = source.size.min(target.size_2d());
         let pipeline = source.program.as_ref().and_then(|program| {
-            let preview = previews.entry(source.target).or_insert_with(|| {
-                new_preview(device, vertex, layout, binding, program)
-            });
+            let preview = previews
+                .entry(source.target)
+                .or_insert_with(|| new_preview(device, vertex, layout, binding, program));
             if !Arc::ptr_eq(&preview.program, program) {
                 preview.program = Arc::clone(program);
                 preview.pipeline = make_pipeline(device, vertex, layout, program);

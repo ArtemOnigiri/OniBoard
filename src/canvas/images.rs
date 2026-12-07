@@ -38,6 +38,7 @@ use super::{
     model::{MODEL_DISPLAY_SIZE, MODELS, ModelFile, model_extension, read_model},
     video::{VIDEOS, VideoPreview, video_extension},
     window_waker,
+    youtube::{self, FetchedVideo, YouTubeLink, YouTubeVideo},
 };
 
 pub(super) struct ImageImportPlugin;
@@ -250,10 +251,19 @@ enum ImageSource {
     Clipboard(Image),
     ClipboardGif(Vec<u8>),
     File(PathBuf),
+    YouTube(YouTubeLink),
 }
 
 impl ImageSource {
     fn prepare(self, position: ImagePlacement, max_size: u32) -> Option<PreparedPlacement> {
+        if let Self::YouTube(link) = self {
+            let video = FetchedVideo::fetch(link, max_size)?;
+            return Some(PreparedPlacement {
+                position,
+                image: video.image,
+                video: Some((video.link, video.title)),
+            });
+        }
         let image = match self {
             Self::Clipboard(image) => PreparedImage::new(image),
             Self::ClipboardGif(bytes) => PreparedImage::gif(bytes, max_size)
@@ -281,8 +291,13 @@ impl ImageSource {
                         .flatten()
                 }
             }
+            Self::YouTube(_) => unreachable!("handled above"),
         }?;
-        Some(PreparedPlacement { position, image })
+        Some(PreparedPlacement {
+            position,
+            image,
+            video: None,
+        })
     }
 }
 
@@ -321,6 +336,8 @@ struct ImagePlacement {
 struct PreparedPlacement {
     position: ImagePlacement,
     image: PreparedImage,
+    /// The link and title of a YouTube video whose preview `image` is.
+    video: Option<(YouTubeLink, Arc<str>)>,
 }
 
 fn start_image_import_worker(
@@ -416,6 +433,12 @@ fn request_paste(
             continue;
         }
         // Bevy's text editing systems also use the Clipboard resource.
+        if let Some(Ok(text)) = clipboard.fetch_text().poll_result()
+            && let Some(link) = YouTubeLink::parse(&text)
+        {
+            worker.submit(position, ImageSource::YouTube(link));
+            continue;
+        }
         if let Some(image) = read_clipboard_image(&mut clipboard, worker.max_size) {
             worker.submit(position, ImageSource::Clipboard(image));
         }
@@ -495,7 +518,12 @@ impl PreparedPlacement {
             center,
             scale,
         } = self.position;
-        let pixels = self.image.pixels.size().as_vec2();
+        // Videos from links are cards of one size whatever their preview's resolution.
+        let pixels = if self.video.is_some() {
+            youtube::CARD_SIZE
+        } else {
+            self.image.pixels.size().as_vec2()
+        };
         if pixels.min_element() <= 0.0 {
             return;
         }
@@ -503,9 +531,16 @@ impl PreparedPlacement {
         let display_size = pixels * fit;
         let max_offset = (viewport - display_size) * 0.5;
         let position = center + cursor.clamp(-max_offset, max_offset) * scale;
+        let asset = self.image.into_asset();
+        let content = match self.video {
+            Some((link, title)) => {
+                ImageContent::YouTube(Arc::new(YouTubeVideo { asset, link, title }))
+            }
+            None => ImageContent::Media(asset),
+        };
         let snapshot = ImageSnapshot {
             id: Uuid::new_v4(),
-            content: ImageContent::Media(self.image.into_asset()),
+            content,
             playback: Default::default(),
             orbit: Default::default(),
             code_hidden: false,

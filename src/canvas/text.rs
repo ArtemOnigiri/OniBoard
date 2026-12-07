@@ -616,7 +616,7 @@ fn shared_color(board: &BoardImages, ids: &[Uuid]) -> Option<Option<[u8; 4]>> {
 
 /// The size text is rasterized at for `points` screen points, rounded up to steps that grow with
 /// the size, so that zooming reuses glyphs.
-fn raster_points(points: f32) -> f32 {
+pub(super) fn raster_points(points: f32) -> f32 {
     let points = points.clamp(1.0, MAX_RASTER_POINTS);
     let step = (points / 16.0).log2().floor().exp2().max(1.0);
     ((points / step).ceil() * step).min(MAX_RASTER_POINTS)

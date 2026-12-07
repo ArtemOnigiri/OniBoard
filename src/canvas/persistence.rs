@@ -27,6 +27,7 @@ use super::{
     text::TextBlock,
     video::is_video,
     window_waker,
+    youtube::{YouTubeLink, YouTubeVideo, card_geometry},
 };
 use bevy::{
     asset::AssetTrackingSystems,
@@ -288,7 +289,36 @@ fn load_board(
                 });
                 ImageContent::Media(Arc::clone(asset))
             }
+            ItemContent::YouTube {
+                asset,
+                video,
+                start,
+                title,
+            } => {
+                let asset = assets.entry(asset).or_insert_with(|| {
+                    Arc::new(ImageAsset {
+                        path: asset.clone(),
+                        pending: None,
+                    })
+                });
+                ImageContent::YouTube(Arc::new(YouTubeVideo {
+                    asset: Arc::clone(asset),
+                    link: YouTubeLink {
+                        id: video.clone(),
+                        start: start.clone(),
+                    },
+                    title: Arc::from(title.as_str()),
+                }))
+            }
         };
+        let mut geometry = ImageGeometry {
+            translation: Vec3::new(item.x, item.y, layers.next()),
+            size: Vec2::new(item.width, item.height),
+        };
+        // Videos pasted before they became cards kept only their preview's proportions.
+        if matches!(content, ImageContent::YouTube(_)) {
+            geometry = card_geometry(geometry);
+        }
         board.insert(ImageSnapshot {
             id: item.id,
             content,
@@ -307,10 +337,7 @@ fn load_board(
                     ..
                 }
             ),
-            geometry: ImageGeometry {
-                translation: Vec3::new(item.x, item.y, layers.next()),
-                size: Vec2::new(item.width, item.height),
-            },
+            geometry,
         });
     }
 
@@ -486,6 +513,12 @@ fn board_snapshot(board: &BoardImages) -> BoardSnapshot {
                 },
                 ImageContent::Media(asset) => ItemContent::Image {
                     asset: asset.path.clone(),
+                },
+                ImageContent::YouTube(video) => ItemContent::YouTube {
+                    asset: video.asset.path.clone(),
+                    video: video.link.id.clone(),
+                    start: video.link.start.clone(),
+                    title: video.title.to_string(),
                 },
             },
         });

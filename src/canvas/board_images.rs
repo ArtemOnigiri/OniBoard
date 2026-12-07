@@ -26,6 +26,7 @@ use super::{
     shader::{ShaderHistory, ShaderItem},
     text::{TextBlock, TextItem},
     video::{VideoClip, VideoPlayback, VideoPlayer, control_reach, controls_bounds, is_video},
+    youtube::YouTubeVideo,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,13 +71,23 @@ pub(super) enum ImageContent {
     Shader(Arc<str>),
     Drawing(Arc<Stroke>),
     Text(Arc<TextBlock>),
+    /// A YouTube video, shown as its preview image.
+    YouTube(Arc<YouTubeVideo>),
 }
 
 impl ImageSnapshot {
     pub(super) fn media(&self) -> Option<&Arc<ImageAsset>> {
         match &self.content {
             ImageContent::Media(asset) => Some(asset),
+            ImageContent::YouTube(video) => Some(&video.asset),
             ImageContent::Shader(_) | ImageContent::Drawing(_) | ImageContent::Text(_) => None,
+        }
+    }
+
+    pub(super) fn youtube(&self) -> Option<&Arc<YouTubeVideo>> {
+        match &self.content {
+            ImageContent::YouTube(video) => Some(video),
+            _ => None,
         }
     }
 
@@ -90,7 +101,7 @@ impl ImageSnapshot {
     pub(super) fn shader(&self) -> Option<&Arc<str>> {
         match &self.content {
             ImageContent::Shader(source) => Some(source),
-            ImageContent::Media(_) | ImageContent::Drawing(_) | ImageContent::Text(_) => None,
+            _ => None,
         }
     }
 
@@ -597,6 +608,7 @@ fn sync_visible_images(
     for image in entering {
         let asset = match &image.content {
             ImageContent::Media(asset) => asset,
+            ImageContent::YouTube(video) => &video.asset,
             ImageContent::Shader(_) => {
                 commands.spawn(ShaderItem { id: image.id });
                 continue;

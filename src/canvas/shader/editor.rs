@@ -162,7 +162,12 @@ pub(super) struct PaneViewport {
 }
 
 impl PaneViewport {
-    pub(super) fn new(pane: Rect, center: Vec2, units_per_pixel: f32, screen: Vec2) -> Option<Self> {
+    pub(super) fn new(
+        pane: Rect,
+        center: Vec2,
+        units_per_pixel: f32,
+        screen: Vec2,
+    ) -> Option<Self> {
         let project = |point| (point - center) * SCREEN_TO_WORLD / units_per_pixel + screen * 0.5;
         let pane = Rect::from_corners(project(pane.min), project(pane.max));
         // Snap the render target to physical pixels while keeping the UI layout fractional.
