@@ -22,6 +22,9 @@ use uuid::Uuid;
 
 const VIDEO_CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg";
 const MAX_VIDEO_EDGE: u32 = 1280;
+/// Samples quieter than -60 dBFS are treated as silence, so encoder noise in an empty track
+/// does not count as sound.
+const SILENCE_LEVEL: i16 = 33;
 
 pub(in crate::canvas) const VIDEOS: &str = "assets/video";
 
@@ -166,7 +169,7 @@ impl VideoPreview {
             has_audio: information.has_audio,
         };
         let file = clip.file();
-        let pixels = checked_output(clip.video_command(file.path(), 0.0, true), "ffmpeg")?;
+        let pixels = checked_output(clip.video_command(file.path(), 0.0, true, false), "ffmpeg")?;
         if pixels.len() != size.x as usize * size.y as usize * 4 {
             return Err(io::Error::other(
                 "FFmpeg could not decode the first video frame",
@@ -184,6 +187,49 @@ impl VideoClip {
         let file = self.file();
         io::copy(&mut File::open(file.path())?, target)?;
         Ok(())
+    }
+
+    /// Whether the audio track that playback uses has anything audible. Stops decoding at the
+    /// first audible sample; a track that cannot be decoded counts as sound.
+    pub(in crate::canvas) fn has_sound(&self) -> bool {
+        if !self.has_audio {
+            return false;
+        }
+        let file = self.file();
+        let mut command = ffmpeg_input(file.path(), 0.0);
+        command.args([
+            "-map",
+            "0:a:0",
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "pipe:1",
+        ]);
+        let Ok((_process, mut reader)) = MediaProcess::spawn(command, file) else {
+            return true;
+        };
+        let mut bytes = vec![0; 64 * 1024];
+        let mut decoded = false;
+        // A read can end inside a sample: its first byte waits at the front of the buffer.
+        let mut carried = 0;
+        loop {
+            let count = match reader.read(&mut bytes[carried..]) {
+                Ok(0) => return !decoded,
+                Ok(count) => carried + count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return true,
+            };
+            decoded = true;
+            let (samples, rest) = bytes[..count].as_chunks::<2>();
+            if samples.iter().any(|&sample| {
+                i16::from_le_bytes(sample).unsigned_abs() >= SILENCE_LEVEL.unsigned_abs()
+            }) {
+                return true;
+            }
+            carried = rest.len();
+            bytes.copy_within(count - carried..count, 0);
+        }
     }
 
     pub(in crate::canvas) fn mark_saved(&self, path: PathBuf) {
@@ -213,8 +259,8 @@ impl VideoClip {
         )
     }
 
-    fn video_command(&self, path: &Path, position: f64, still: bool) -> Command {
-        let mut command = ffmpeg_input(path, position);
+    fn video_command(&self, path: &Path, position: f64, still: bool, looping: bool) -> Command {
+        let mut command = ffmpeg_command(path, position, looping);
         let mut filter = format!(
             "scale={}:{}:flags=bilinear,setsar=1",
             self.size.x, self.size.y
@@ -364,7 +410,15 @@ fn checked_output(mut command: Command, name: &str) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn ffmpeg_input(path: &Path, position: f64) -> Command {
+    ffmpeg_command(path, position, false)
+}
+
+/// FFmpeg reading `path` from `position`, and when `looping`, from the start again at its end.
+fn ffmpeg_command(path: &Path, position: f64, looping: bool) -> Command {
     let mut command = MediaTool::Ffmpeg.command();
+    if looping {
+        command.args(["-stream_loop", "-1"]);
+    }
     command
         .args([
             "-v",
@@ -439,11 +493,13 @@ impl FrameDecoder {
         clip: &VideoClip,
         position: f64,
         playing: bool,
+        looping: bool,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        let looping = playing && looping;
         let start = clip.decode_start(position);
         let file = clip.file();
-        let command = clip.video_command(file.path(), start, !playing);
+        let command = clip.video_command(file.path(), start, !playing, looping);
         let (process, mut reader) = MediaProcess::spawn(command, file)?;
         let size = clip.size;
         let duration = clip.duration;
@@ -469,7 +525,7 @@ impl FrameDecoder {
                         break;
                     }
                     let elapsed = index as f64 / frame_rate;
-                    if start + elapsed >= duration && index > 0 {
+                    if !looping && start + elapsed >= duration && index > 0 {
                         break;
                     }
                     let start_time = *started.get_or_insert_with(Instant::now);
@@ -477,7 +533,12 @@ impl FrameDecoder {
                     if stopping.load(Ordering::Relaxed) {
                         return;
                     }
-                    let position = if playing { start + elapsed } else { position };
+                    // A looping video keeps its position, so it never asks for a save.
+                    let position = if playing && !looping {
+                        start + elapsed
+                    } else {
+                        position
+                    };
                     posted.lock().unwrap().frame = Some(VideoFrame { pixels, position });
                     wake();
                 }
@@ -566,4 +627,48 @@ pub(in crate::canvas) fn write_test_video(path: &Path) -> bool {
         .arg(path);
     checked_output(command, "ffmpeg").unwrap();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_clip(path: &Path, audio: Option<&str>) -> bool {
+        if !write_test_video(path) {
+            return false;
+        }
+        let mut command = MediaTool::Ffmpeg.command();
+        command.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=32x18:r=10:d=1",
+        ]);
+        if let Some(audio) = audio {
+            command.args(["-f", "lavfi", "-i", audio, "-c:a", "aac", "-shortest"]);
+        }
+        command.args(["-c:v", "mpeg4", "-y", "-f", "mp4"]).arg(path);
+        checked_output(command, "ffmpeg").unwrap();
+        true
+    }
+
+    #[test]
+    fn tells_sound_from_a_missing_or_silent_audio_track() {
+        let cases = [
+            (None, false),
+            (Some("anullsrc=r=48000:cl=stereo"), false),
+            (Some("sine=frequency=440:duration=1"), true),
+        ];
+        for (audio, sound) in cases {
+            let path = std::env::temp_dir().join(format!("board-sound-{}.mp4", Uuid::new_v4()));
+            if !write_clip(&path, audio) {
+                return;
+            }
+            let preview = VideoPreview::restore(path.clone(), 1024).unwrap();
+            assert_eq!(preview.clip.has_sound(), sound, "{audio:?}");
+            fs::remove_file(path).unwrap();
+        }
+    }
 }

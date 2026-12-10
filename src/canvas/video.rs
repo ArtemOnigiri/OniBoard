@@ -55,6 +55,9 @@ pub(super) struct VideoPlayback {
     #[serde(rename = "position_seconds")]
     pub position: f64,
     pub volume: f32,
+    /// Plays continuously without sound or controls, like a GIF.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub looping: bool,
 }
 
 impl Default for VideoPlayback {
@@ -62,6 +65,7 @@ impl Default for VideoPlayback {
         Self {
             position: 0.0,
             volume: 1.0,
+            looping: false,
         }
     }
 }
@@ -83,6 +87,7 @@ impl VideoPlayback {
             } else {
                 1.0
             },
+            looping: self.looping,
         }
     }
 }
@@ -92,6 +97,7 @@ pub(super) struct VideoPlayer {
     clip: Arc<VideoClip>,
     position: f64,
     volume: f32,
+    looping: bool,
     session: Option<Session>,
     texture: Option<Handle<Image>>,
     controls: Option<[Entity; CONTROL_COUNT]>,
@@ -110,6 +116,7 @@ impl VideoPlayer {
             clip,
             position: 0.0,
             volume: 1.0,
+            looping: false,
             session: None,
             texture: None,
             controls: None,
@@ -120,6 +127,7 @@ impl VideoPlayer {
         VideoPlayback {
             position: self.position,
             volume: self.volume,
+            looping: self.looping,
         }
     }
 
@@ -142,9 +150,15 @@ impl VideoPlayer {
         proxy: Option<&EventLoopProxyWrapper>,
     ) {
         self.stop(commands);
-        match FrameDecoder::start(&self.clip, self.position, playing, window_waker(proxy)) {
+        match FrameDecoder::start(
+            &self.clip,
+            self.position,
+            playing,
+            self.looping,
+            window_waker(proxy),
+        ) {
             Ok(decoder) => {
-                let audio = (playing && self.clip.has_audio)
+                let audio = (playing && self.clip.has_audio && !self.looping)
                     .then(|| {
                         VideoAudio::start(&self.clip, self.position)
                             .inspect_err(|error| warn!("Could not start video audio: {error}"))
@@ -185,7 +199,11 @@ fn update_players(
         {
             player.position = item.playback.position.min(player.clip.duration);
             player.volume = item.playback.volume;
-            if player.position > 0.0 {
+            player.looping = item.playback.looping;
+            if player.looping {
+                // Like a GIF, it plays whenever it is on screen.
+                player.start(true, &mut commands, proxy.as_deref());
+            } else if player.position > 0.0 {
                 player.start(false, &mut commands, proxy.as_deref());
             }
         }
@@ -222,13 +240,15 @@ fn update_players(
             }
             if let Some(completion) = update.completion {
                 match completion {
+                    // The decoder loops by itself, so it ends only when FFmpeg fails.
+                    DecodeEnd::Finished if player.looping => {}
                     DecodeEnd::Finished if player.is_playing() => {
                         player.position = player.clip.duration;
                         checkpoint = true;
                     }
                     DecodeEnd::NoFrames => {
                         warn!("Could not decode video frame for {}", object.asset);
-                        checkpoint |= player.is_playing();
+                        checkpoint |= player.is_playing() && !player.looping;
                     }
                     _ => {}
                 }
@@ -236,7 +256,9 @@ fn update_players(
             }
         }
 
-        for action in &actions {
+        // A looping video has no controls to act on.
+        let looping = player.looping;
+        for action in actions.iter().filter(|_| !looping) {
             let playing = player.is_playing();
             match **action {
                 VideoAction::Toggle(id) if id == object.id => {

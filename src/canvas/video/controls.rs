@@ -124,7 +124,7 @@ pub(in crate::canvas) fn control_at(
     let (item, control) = board
         .query(search)
         .into_iter()
-        .filter(|item| item.is_video())
+        .filter(|item| item.has_video_controls())
         .filter_map(|item| {
             let layout = ControlLayout::new(item.geometry.rect(), scale, viewport_bottom);
             let control = if layout.speaker.contains(point) {
@@ -181,7 +181,7 @@ pub(super) fn sync_video_controls(
     let seek = selection.video_seek();
     let open_volume = selection.volume_popup();
     for (entity, object, transform, sprite, mut player) in &mut players {
-        let Some(size) = sprite.custom_size else {
+        let Some(size) = sprite.custom_size.filter(|_| !player.looping) else {
             continue;
         };
         let body = Rect::from_center_size(transform.translation.truncate(), size);

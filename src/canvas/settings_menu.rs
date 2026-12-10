@@ -25,9 +25,9 @@ pub(super) fn api_key_available() -> Result<bool, &'static str> {
 }
 
 const MAX_KEY_LEN: usize = 1024;
-const MUTED: Color = Color::srgb_u8(168, 173, 184);
-const FOREGROUND: Color = Color::srgb_u8(237, 239, 244);
-const BUTTON: Color = Color::srgb_u8(55, 59, 69);
+pub(super) const MUTED: Color = Color::srgb_u8(168, 173, 184);
+pub(super) const FOREGROUND: Color = Color::srgb_u8(237, 239, 244);
+pub(super) const BUTTON: Color = Color::srgb_u8(55, 59, 69);
 
 pub(super) struct SettingsMenuPlugin;
 
@@ -52,6 +52,8 @@ impl Plugin for SettingsMenuPlugin {
 #[derive(Resource)]
 pub(super) struct SettingsMenu {
     open: bool,
+    /// Another modal dialog, which handles Escape itself.
+    dialog: bool,
     blocks_board_input: bool,
     status: Status,
     key_revision: u64,
@@ -64,6 +66,7 @@ impl Default for SettingsMenu {
     fn default() -> Self {
         Self {
             open: false,
+            dialog: false,
             blocks_board_input: false,
             status: Status::default(),
             key_revision: 0,
@@ -81,6 +84,15 @@ impl SettingsMenu {
 
     pub(super) fn blocks_board_input(&self) -> bool {
         self.blocks_board_input
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Blocks board input from the next frame while another modal dialog is open.
+    pub(super) fn set_dialog(&mut self, open: bool) {
+        self.dialog = open;
     }
 
     fn clear_entry(&mut self) {
@@ -159,8 +171,9 @@ fn read_menu_input(
 ) {
     let (window_entity, window) = *window;
     // Consume board input for the whole frame when closing, including the release of a UI button.
-    if menu.blocks_board_input != menu.open {
-        menu.blocks_board_input = menu.open;
+    let blocking = menu.open || menu.dialog;
+    if menu.blocks_board_input != blocking {
+        menu.blocks_board_input = blocking;
     }
     for event in events.read() {
         match event {
@@ -185,7 +198,10 @@ fn read_menu_input(
                 let editing_text = focus
                     .get()
                     .is_some_and(|entity| text_editors.contains(entity));
-                if key.key_code == KeyCode::Escape && !key.repeat && !(editing_text && !menu.open) {
+                if key.key_code == KeyCode::Escape
+                    && !key.repeat
+                    && !((editing_text || menu.dialog) && !menu.open)
+                {
                     menu.blocks_board_input = true;
                     if menu.open {
                         menu.close();
@@ -340,7 +356,7 @@ fn spawn_menu(mut commands: Commands, camera: Single<Entity, With<CanvasCamera>>
 #[derive(Component)]
 struct EntryText;
 
-fn label(text: &str, size: f32, color: Color) -> impl Bundle {
+pub(super) fn label(text: &str, size: f32, color: Color) -> impl Bundle {
     (
         Text::new(text),
         TextFont::from_font_size(size),

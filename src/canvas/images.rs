@@ -1,6 +1,7 @@
 mod clipboard_gif;
 mod gif;
 mod mipmaps;
+mod video_choice;
 
 use std::{
     fs, io,
@@ -27,6 +28,7 @@ use uuid::Uuid;
 #[cfg(test)]
 pub(super) use gif::test_gif;
 pub(super) use gif::{GifAnimation, read_gif_bytes};
+use video_choice::VideoChoices;
 
 use super::{
     CanvasCamera,
@@ -36,7 +38,7 @@ use super::{
     history::{ImageEdit, ImageHistory},
     image_editing::EditImages,
     model::{MODEL_DISPLAY_SIZE, MODELS, ModelFile, model_extension, read_model},
-    video::{VIDEOS, VideoPreview, video_extension},
+    video::{VIDEOS, VideoPlayback, VideoPreview, video_extension},
     window_waker,
     youtube::{self, FetchedVideo, YouTubeLink, YouTubeVideo},
 };
@@ -209,6 +211,7 @@ pub(super) fn render_texture(mut image: Image) -> Image {
 
 impl Plugin for ImageImportPlugin {
     fn build(&self, app: &mut App) {
+        video_choice::build(app);
         app.add_systems(Startup, start_image_import_worker)
             .add_systems(
                 Update,
@@ -262,6 +265,7 @@ impl ImageSource {
                 position,
                 image: video.image,
                 video: Some((video.link, video.title)),
+                silent_video: false,
             });
         }
         let image = match self {
@@ -293,10 +297,14 @@ impl ImageSource {
             }
             Self::YouTube(_) => unreachable!("handled above"),
         }?;
+        // Only a video without sound may be shown as a GIF.
+        let silent_video =
+            matches!(&image.pixels, ImagePixels::Video(preview) if !preview.clip.has_sound());
         Some(PreparedPlacement {
             position,
             image,
             video: None,
+            silent_video,
         })
     }
 }
@@ -338,6 +346,8 @@ struct PreparedPlacement {
     image: PreparedImage,
     /// The link and title of a YouTube video whose preview `image` is.
     video: Option<(YouTubeLink, Arc<str>)>,
+    /// A video file without sound, inserted as a video or a GIF as the user chooses.
+    silent_video: bool,
 }
 
 fn start_image_import_worker(
@@ -476,12 +486,13 @@ fn place_images(
     mut images: ResMut<BoardImages>,
     mut layers: ResMut<ImageLayers>,
     mut history: ResMut<ImageHistory>,
+    mut choices: ResMut<VideoChoices>,
     mut closing: MessageReader<WindowCloseRequested>,
     mut exiting: MessageReader<AppExit>,
 ) {
-    let Some(mut worker) = worker else { return };
     let closing = closing.read().count() > 0;
     let exiting = exiting.read().count() > 0;
+    let Some(mut worker) = worker else { return };
     while worker.pending > 0 {
         let results = worker.results.get_mut().unwrap();
         let result = if closing || exiting {
@@ -493,7 +504,11 @@ fn place_images(
             Ok(image) => {
                 worker.pending -= 1;
                 if let Some(image) = image {
-                    image.insert(&mut images, &mut layers, &mut history);
+                    if image.silent_video && !(closing || exiting) {
+                        choices.push(image);
+                    } else {
+                        image.insert(false, &mut images, &mut layers, &mut history);
+                    }
                 }
             }
             Err(mpsc::TryRecvError::Empty) => break,
@@ -503,11 +518,19 @@ fn place_images(
             }
         }
     }
+    // Silent videos still waiting for a choice are kept as videos.
+    if closing || exiting {
+        for video in choices.take_all() {
+            video.insert(false, &mut images, &mut layers, &mut history);
+        }
+    }
 }
 
 impl PreparedPlacement {
+    /// Adds the item to the board; a `looping` video plays like a GIF.
     fn insert(
         self,
+        looping: bool,
         images: &mut BoardImages,
         layers: &mut ImageLayers,
         history: &mut ImageHistory,
@@ -541,7 +564,10 @@ impl PreparedPlacement {
         let snapshot = ImageSnapshot {
             id: Uuid::new_v4(),
             content,
-            playback: Default::default(),
+            playback: VideoPlayback {
+                looping,
+                ..default()
+            },
             orbit: Default::default(),
             code_hidden: false,
             geometry: ImageGeometry {
@@ -597,6 +623,7 @@ mod tests {
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<ColorMaterial>>()
             .init_resource::<TestClipboard>()
+            .init_resource::<VideoChoices>()
             .add_message::<FileDragAndDrop>()
             .add_message::<WindowEvent>()
             .add_message::<WindowCloseRequested>()

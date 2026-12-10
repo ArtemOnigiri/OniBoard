@@ -917,6 +917,7 @@ mod tests {
         let saved = VideoPlayback {
             position: 1.5,
             volume: 0.25,
+            looping: false,
         };
         app.world_mut().write_message(VideoAction::Seek(id, 0.75));
         app.world_mut()

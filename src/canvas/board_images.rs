@@ -109,6 +109,11 @@ impl ImageSnapshot {
         self.media().is_some_and(|asset| is_video(&asset.path))
     }
 
+    /// A video that plays like a GIF has neither controls nor sound.
+    pub(super) fn has_video_controls(&self) -> bool {
+        self.is_video() && !self.playback.looping
+    }
+
     pub(super) fn compare_depth(&self, other: &Self) -> Ordering {
         self.geometry
             .translation
@@ -516,7 +521,7 @@ fn sync_visible_images(
         let mut visible = board.query(area.extend_y(below, video_reach));
         visible.retain(|image| {
             area.overlaps(image.geometry.bounds())
-                || image.is_video()
+                || image.has_video_controls()
                     && area.overlaps(controls_bounds(
                         image.geometry.rect(),
                         scale,

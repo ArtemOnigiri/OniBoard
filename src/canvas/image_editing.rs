@@ -675,7 +675,10 @@ fn edit_images(
                         && modifiers.get_pressed().next().is_none()
                     {
                         for &id in &selection.images {
-                            if images.get(id).is_some_and(ImageSnapshot::is_video) {
+                            if images
+                                .get(id)
+                                .is_some_and(ImageSnapshot::has_video_controls)
+                            {
                                 video_action.write(VideoAction::Toggle(id));
                             }
                         }
