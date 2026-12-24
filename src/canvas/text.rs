@@ -37,7 +37,7 @@ use super::{
 };
 
 /// New blocks have letters this large on screen, whatever the zoom.
-const DEFAULT_FONT_POINTS: f32 = 32.0;
+const DEFAULT_FONT_POINTS: f32 = 32.0 * super::NEW_ITEM_SCALE;
 const DEFAULT_COLOR: [u8; 4] = PALETTE[0];
 /// Line height as a multiple of the font size.
 const LINE_HEIGHT: f32 = 1.2;
@@ -989,12 +989,14 @@ mod tests {
         assert_eq!(top_left(geometry), Vec2::new(-200.0, 150.0));
         assert!(editor(&app).is_some());
 
-        type_text(&mut app, "Привет\nмир", Vec2::new(180.0, 76.8));
+        let raster = raster_points(DEFAULT_FONT_POINTS);
+        let two_lines = Vec2::new(6.0, 2.0 * LINE_HEIGHT) * raster;
+        type_text(&mut app, "Привет\nмир", two_lines);
         let Ok([(text, geometry)]) = <[_; 1]>::try_from(texts(&app)) else {
             panic!("expected one block");
         };
         assert_eq!(text, "Привет\nмир");
-        assert!(geometry.size.abs_diff_eq(Vec2::new(180.0, 76.8), 1e-3));
+        assert!(geometry.size.abs_diff_eq(Vec2::new(64.0, 25.6), 1e-3));
         assert!(top_left(geometry).abs_diff_eq(Vec2::new(-200.0, 150.0), 1e-3));
 
         // Keys go to the block, not to the board.
@@ -1024,7 +1026,7 @@ mod tests {
         click_at(&mut app, window, inside);
         click_at(&mut app, window, inside);
         assert!(editor(&app).is_some());
-        type_text(&mut app, "", Vec2::new(0.0, 38.4));
+        type_text(&mut app, "", Vec2::new(0.0, LINE_HEIGHT * raster));
         app.world_mut().resource_mut::<InputFocus>().clear();
         app.update();
         assert!(texts(&app).is_empty());

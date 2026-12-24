@@ -243,7 +243,7 @@ pub(super) fn add_shader(
         content: ImageContent::Shader(Arc::from(glsl::DEFAULT_SOURCE)),
         geometry: ImageGeometry {
             translation: center.extend(layers.next()),
-            size: preferred_size * fit * scale,
+            size: preferred_size * fit * super::NEW_ITEM_SCALE * scale,
         },
         playback: default(),
         orbit: default(),
@@ -670,6 +670,7 @@ mod tests {
             &mut history,
         );
         let shown = board.get(id).unwrap().geometry;
+        assert_eq!(shown.size, Vec2::new(320.0, 128.0));
         let preview = preview_rect(&board, id);
 
         let (before, after) = board.toggle_shader_code(id).unwrap();

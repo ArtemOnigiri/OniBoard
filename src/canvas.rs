@@ -47,6 +47,8 @@ const BACKGROUND: Color = Color::srgb_u8(34, 34, 34);
 const GRID_DEPTH: f32 = -900.0;
 const MIN_SCALE: f32 = 1.0 / 64.0;
 const MAX_SCALE: f32 = 256.0;
+/// Applied to new items after fitting them to the window, before converting to board units.
+const NEW_ITEM_SCALE: f32 = 1.0 / 3.0;
 const SCREEN_TO_WORLD: Vec2 = Vec2::new(1.0, -1.0);
 /// A gesture keeps its target while its events, including momentum, keep arriving.
 const GESTURE_LATCH: Duration = Duration::from_millis(250);

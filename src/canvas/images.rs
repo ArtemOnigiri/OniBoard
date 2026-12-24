@@ -556,7 +556,7 @@ impl PreparedPlacement {
             return;
         }
         let fit = (viewport * 0.75 / pixels).min_element().min(1.0);
-        let display_size = pixels * fit;
+        let display_size = pixels * fit * super::NEW_ITEM_SCALE;
         let max_offset = (viewport - display_size) * 0.5;
         let position = center + cursor.clamp(-max_offset, max_offset) * scale;
         let asset = self.image.into_asset();
@@ -791,7 +791,7 @@ mod tests {
             .query::<(&Sprite, &Transform)>()
             .single(world)
             .unwrap();
-        assert_eq!(sprite.custom_size, Some(Vec2::new(4.0, 2.0)));
+        assert_eq!(sprite.custom_size, Some(Vec2::new(4.0, 2.0) / 3.0));
         assert_eq!(transform.translation, Vec3::new(30.0, -15.0, 0.0));
         let asset = world
             .resource::<Assets<Image>>()
@@ -826,7 +826,11 @@ mod tests {
             assert!(item.has_playback_controls());
             let path = &item.media().unwrap().path;
             assert!(path.starts_with("assets/audio/") && path.ends_with(".mp3"));
-            assert_eq!(item.geometry.size, Vec2::new(384.0, 88.0));
+            assert!(
+                item.geometry
+                    .size
+                    .abs_diff_eq(Vec2::new(128.0, 88.0 / 3.0), 1e-4)
+            );
         }
     }
 
@@ -863,6 +867,8 @@ mod tests {
         assert!(dropped.asset.ends_with(".gif"));
         assert_eq!(dropped.asset, pasted.asset);
         assert_eq!(dropped_sprite.image, pasted_sprite.image);
+        assert_eq!(dropped_sprite.custom_size, Some(Vec2::new(2.0, 1.0) / 3.0));
+        assert_eq!(pasted_sprite.custom_size, dropped_sprite.custom_size);
     }
 
     #[test]
@@ -886,8 +892,8 @@ mod tests {
             .query::<(&Sprite, &Transform)>()
             .single(world)
             .unwrap();
-        assert_eq!(sprite.custom_size, Some(Vec2::new(300.0, 150.0)));
-        assert_eq!(transform.translation, Vec3::new(80.0, 60.0, 0.0));
+        assert_eq!(sprite.custom_size, Some(Vec2::new(100.0, 50.0)));
+        assert_eq!(transform.translation, Vec3::new(180.0, 110.0, 0.0));
         let thumbnail = world
             .resource::<Assets<Image>>()
             .get(&sprite.image)

@@ -40,7 +40,7 @@ pub(super) use animation::{ModelAnimations, animation_row_at, list_bounds};
 pub(crate) use source::ModelSourcePlugin;
 pub(super) use source::{MODELS, ModelFile, is_model, model_extension, read_model};
 
-/// The size of a newly imported model on screen, in logical pixels.
+/// Base size in logical pixels before fitting and scaling a newly imported model.
 pub(super) const MODEL_DISPLAY_SIZE: UVec2 = UVec2::new(640, 480);
 /// The header that moves the model around the board looks like a shader's.
 const MODEL_FRAME: Color = FRAME_COLOR;

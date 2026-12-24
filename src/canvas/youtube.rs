@@ -66,7 +66,7 @@ const TITLE_WIDTH: f32 = 1.0 - 2.0 * TEXT_LEFT;
 const CARD_RADIUS: f32 = 0.024;
 /// The card's height in card widths.
 const CARD_ASPECT: f32 = TITLE_TOP + TITLE_FONT * TITLE_LINE_HEIGHT * TITLE_LINES as f32 + 0.06;
-/// The size of a pasted card in screen points.
+/// Base size in screen points before fitting and scaling a pasted card.
 pub(super) const CARD_SIZE: Vec2 = Vec2::new(420.0, 420.0 * CARD_ASPECT);
 /// Kurale has no bold face, so the title is drawn twice this many font sizes apart.
 const BOLD_OFFSET: f32 = 0.04;
