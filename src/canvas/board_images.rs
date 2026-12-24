@@ -25,7 +25,7 @@ use super::{
     quad_tree::{Bounds, QuadTree},
     shader::{ShaderHistory, ShaderItem},
     text::{TextBlock, TextItem},
-    video::{VideoClip, VideoPlayback, VideoPlayer, control_reach, controls_bounds, is_video},
+    video::{MediaClip, MediaPlayback, MediaPlayer, control_reach, controls_bounds, is_clip},
     youtube::YouTubeVideo,
 };
 
@@ -59,7 +59,7 @@ pub(super) struct ImageSnapshot {
     pub id: Uuid,
     pub content: ImageContent,
     pub geometry: ImageGeometry,
-    pub playback: VideoPlayback,
+    pub playback: MediaPlayback,
     pub orbit: ModelOrbit,
     /// A shader whose code panel is hidden keeps only the preview half of its full width.
     pub code_hidden: bool,
@@ -105,13 +105,13 @@ impl ImageSnapshot {
         }
     }
 
-    pub(super) fn is_video(&self) -> bool {
-        self.media().is_some_and(|asset| is_video(&asset.path))
+    pub(super) fn is_clip(&self) -> bool {
+        self.media().is_some_and(|asset| is_clip(&asset.path))
     }
 
     /// A video that plays like a GIF has neither controls nor sound.
-    pub(super) fn has_video_controls(&self) -> bool {
-        self.is_video() && !self.playback.looping
+    pub(super) fn has_playback_controls(&self) -> bool {
+        self.is_clip() && !self.playback.looping
     }
 
     pub(super) fn compare_depth(&self, other: &Self) -> Ordering {
@@ -129,7 +129,7 @@ pub(super) struct BoardImages {
     index: QuadTree,
     revision: u64,
     state_revision: u64,
-    video_count: usize,
+    clip_count: usize,
     models: HashSet<Uuid>,
     shader_histories: HashMap<Uuid, ShaderHistory>,
 }
@@ -143,14 +143,9 @@ impl BoardImages {
         (self.revision, self.state_revision)
     }
 
-    pub(super) fn update_video_playback(
-        &mut self,
-        id: Uuid,
-        playback: VideoPlayback,
-        checkpoint: bool,
-    ) {
+    pub(super) fn update_playback(&mut self, id: Uuid, playback: MediaPlayback, checkpoint: bool) {
         if let Some(item) = self.images.get_mut(&id) {
-            // Keep the latest frame for closing and viewport changes without requesting a save per frame.
+            // Keep the latest position for closing and viewport changes without requesting a save per frame.
             item.playback = playback;
             self.state_revision += u64::from(checkpoint);
         }
@@ -238,8 +233,8 @@ impl BoardImages {
         self.images.values()
     }
 
-    pub(super) fn has_videos(&self) -> bool {
-        self.video_count > 0
+    pub(super) fn has_clips(&self) -> bool {
+        self.clip_count > 0
     }
 
     pub(super) fn has_models(&self) -> bool {
@@ -257,10 +252,10 @@ impl BoardImages {
         let id = image.id;
         let bounds = image.geometry.bounds();
         let model = image.media().is_some_and(|asset| is_model(&asset.path));
-        self.video_count += usize::from(image.is_video());
+        self.clip_count += usize::from(image.is_clip());
         if let Some(previous) = self.images.insert(id, image) {
             self.index.remove(id, previous.geometry.bounds());
-            self.video_count -= usize::from(previous.is_video());
+            self.clip_count -= usize::from(previous.is_clip());
             self.shader_histories.remove(&id);
         }
         if model {
@@ -275,7 +270,7 @@ impl BoardImages {
     pub(super) fn remove(&mut self, id: Uuid) -> Option<ImageSnapshot> {
         let image = self.images.remove(&id)?;
         self.index.remove(id, image.geometry.bounds());
-        self.video_count -= usize::from(image.is_video());
+        self.clip_count -= usize::from(image.is_clip());
         self.models.remove(&id);
         self.shader_histories.remove(&id);
         self.revision += 1;
@@ -318,7 +313,7 @@ impl ImageLayers {
         self.0 = if layer < 100.0 {
             layer + 0.01
         } else {
-            // Keep room for video controls between items, and for selection overlays above them.
+            // Keep room for playback controls between items, and for selection overlays above them.
             layer.next_up().next_up().next_up().next_up().min(150.0)
         };
         layer
@@ -380,7 +375,7 @@ struct PreviewTexture {
     handle: Handle<Image>,
     thumbnail_size: Option<UVec2>,
     gif: Option<PlayingGif>,
-    video: Option<Arc<VideoClip>>,
+    clip: Option<Arc<MediaClip>>,
     model: Option<Arc<ModelFile>>,
 }
 
@@ -397,7 +392,7 @@ impl PreviewTexture {
                 thumbnail_size: is_thumbnail.then(|| image.size()),
                 handle: textures.add(image),
                 gif: None,
-                video: None,
+                clip: None,
                 model: None,
             },
             PreviewPixels::Gif(animation) => Self {
@@ -408,14 +403,14 @@ impl PreviewTexture {
                     start: Instant::now(),
                     frame: 0,
                 }),
-                video: None,
+                clip: None,
                 model: None,
             },
-            PreviewPixels::Video(preview) => Self {
+            PreviewPixels::Clip(preview) => Self {
                 handle: textures.add((*preview.poster).clone()),
                 thumbnail_size: None,
                 gif: None,
-                video: Some(preview.clip),
+                clip: Some(preview.clip),
                 model: None,
             },
             // The model's sprite is the frame around the viewport that renders the model.
@@ -423,15 +418,15 @@ impl PreviewTexture {
                 handle: Handle::default(),
                 thumbnail_size: None,
                 gif: None,
-                video: None,
+                clip: None,
                 model: Some(file),
             },
         }
     }
 
     fn attach(&self, entity: &mut EntityCommands) {
-        if let Some(clip) = &self.video {
-            entity.insert(VideoPlayer::new(Arc::clone(clip)));
+        if let Some(clip) = &self.clip {
+            entity.insert(MediaPlayer::new(Arc::clone(clip)));
         }
         if let Some(file) = &self.model {
             entity.insert(ModelView::new(Arc::clone(file)));
@@ -492,7 +487,7 @@ fn sync_visible_images(
         .as_deref()
         .filter(|animations| board.has_models() && !animations.is_empty());
     let control_view = viewport
-        .filter(|_| board.has_videos() || animations.is_some())
+        .filter(|_| board.has_clips() || animations.is_some())
         .map(|_| {
             (
                 projection.scale,
@@ -507,21 +502,21 @@ fn sync_visible_images(
 
     let visible = viewport.map_or_else(Vec::new, |area| {
         let scale = projection.scale;
-        let video_reach = if board.has_videos() {
+        let playback_reach = if board.has_clips() {
             control_reach(scale, open_volume.is_some())
         } else {
             0.0
         };
         let below = if open_volume.is_some() {
-            video_reach
+            playback_reach
         } else {
             0.0
         };
         let bottom = camera.translation.y - size.y * 0.5;
-        let mut visible = board.query(area.extend_y(below, video_reach));
+        let mut visible = board.query(area.extend_y(below, playback_reach));
         visible.retain(|image| {
             area.overlaps(image.geometry.bounds())
-                || image.has_video_controls()
+                || image.has_playback_controls()
                     && area.overlaps(controls_bounds(
                         image.geometry.rect(),
                         scale,

@@ -5,7 +5,7 @@ use bevy::{
     render::render_resource::{AsBindGroup, ShaderType},
     shader::ShaderRef,
     sprite_render::{AlphaMode2d, Material2d},
-    window::{CursorIcon, PrimaryWindow, SystemCursorIcon, WindowEvent},
+    window::{CursorIcon, PrimaryWindow, RawHandleWrapper, SystemCursorIcon, WindowEvent},
 };
 
 use bevy::platform::collections::HashSet;
@@ -20,7 +20,7 @@ use super::{
     history::{GeometryChange, HistoryStep, ImageEdit, ImageHistory},
     images::PasteImage,
     model::{ModelAction, ModelAnimations, animation_row_at, model_viewport_at},
-    navigate_canvas,
+    navigate_canvas, navigation,
     quad_tree::Bounds,
     rectangle_outline::RectangleOutline,
     screen_offset,
@@ -29,7 +29,7 @@ use super::{
         panel_at,
     },
     text::{TextEditor, TextTool},
-    video::{VideoAction, VideoControl, control_at},
+    video::{MediaAction, MediaControl, control_at},
     youtube,
 };
 
@@ -74,13 +74,21 @@ pub(super) struct EditImages;
 
 impl Plugin for ImageEditingPlugin {
     fn build(&self, app: &mut App) {
+        if navigation::ENABLED {
+            app.add_systems(
+                First,
+                navigation::route_space_drag
+                    .after(super::settings_menu::SettingsInput)
+                    .before(bevy::picking::PickingSystems::Input),
+            );
+        }
         // The canvas registers the material for rendering; this keeps headless apps working.
         app.init_resource::<Assets<SnapGuideMaterial>>()
             .init_resource::<ImageSelection>()
             .init_resource::<ImageHistory>()
             .init_resource::<BoardClipboard<Vec<ImageSnapshot>>>()
             .add_message::<PasteImage>()
-            .add_message::<VideoAction>()
+            .add_message::<MediaAction>()
             .add_message::<ModelAction>()
             .add_message::<ShaderMouse>()
             .add_message::<ShaderPlayback>()
@@ -133,13 +141,13 @@ impl ImageSelection {
     pub(super) fn is_dragging(&self) -> bool {
         matches!(
             self.drag,
-            Some(Drag::Transform(_) | Drag::VideoSlider(_) | Drag::ModelOrbit { .. })
+            Some(Drag::Transform(_) | Drag::MediaSlider(_) | Drag::ModelOrbit { .. })
         )
     }
 
-    pub(super) fn video_seek(&self) -> Option<(Uuid, f32)> {
+    pub(super) fn media_seek(&self) -> Option<(Uuid, f32)> {
         match self.drag {
-            Some(Drag::VideoSlider(VideoSlider {
+            Some(Drag::MediaSlider(MediaSlider {
                 id,
                 fraction,
                 kind: SliderKind::Seek,
@@ -153,42 +161,42 @@ impl ImageSelection {
         self.volume_popup
     }
 
-    fn hover_video_control(&mut self, control: Option<(Uuid, VideoControl)>) {
+    fn hover_media_control(&mut self, control: Option<(Uuid, MediaControl)>) {
         self.volume_popup = match self.drag {
-            Some(Drag::VideoSlider(VideoSlider {
+            Some(Drag::MediaSlider(MediaSlider {
                 id,
                 kind: SliderKind::Volume,
                 ..
             })) => Some(id),
             None => control.and_then(|(id, control)| match control {
-                VideoControl::Speaker | VideoControl::Volume(_) => Some(id),
-                VideoControl::Playback | VideoControl::Seek(_) => None,
+                MediaControl::Speaker | MediaControl::Volume(_) => Some(id),
+                MediaControl::Playback | MediaControl::Seek(_) => None,
             }),
             _ => None,
         };
     }
 
-    fn press_video_control(&mut self, id: Uuid, control: VideoControl, point: Vec2) {
+    fn press_media_control(&mut self, id: Uuid, control: MediaControl, point: Vec2) {
         let (kind, bar) = match control {
-            VideoControl::Playback => {
-                self.drag = Some(Drag::VideoPlayback(id));
+            MediaControl::Playback => {
+                self.drag = Some(Drag::PlaybackButton(id));
                 return;
             }
-            VideoControl::Seek(bar) => (SliderKind::Seek, bar),
-            VideoControl::Volume(bar) => (SliderKind::Volume, bar),
-            VideoControl::Speaker => {
+            MediaControl::Seek(bar) => (SliderKind::Seek, bar),
+            MediaControl::Volume(bar) => (SliderKind::Volume, bar),
+            MediaControl::Speaker => {
                 self.volume_popup = Some(id);
                 return;
             }
         };
-        let mut slider = VideoSlider {
+        let mut slider = MediaSlider {
             id,
             kind,
             bar,
             fraction: 0.0,
         };
         slider.drag_to(point);
-        self.drag = Some(Drag::VideoSlider(slider));
+        self.drag = Some(Drag::MediaSlider(slider));
     }
 
     fn bounds(&self, images: &BoardImages) -> Option<Rect> {
@@ -288,8 +296,8 @@ enum Drag {
         end: Vec2,
     },
     Transform(ImageDrag),
-    VideoSlider(VideoSlider),
-    VideoPlayback(Uuid),
+    MediaSlider(MediaSlider),
+    PlaybackButton(Uuid),
     /// A press on a row of a model's animation list.
     ModelAnimation(Uuid, usize),
     ModelOrbit {
@@ -302,14 +310,14 @@ enum Drag {
 /// A button or slider drawn next to an item.
 #[derive(Clone, Copy, PartialEq)]
 enum BoardControl {
-    Video(Uuid, VideoControl),
+    Media(Uuid, MediaControl),
     Animation(Uuid, usize),
 }
 
 impl BoardControl {
-    fn video(self) -> Option<(Uuid, VideoControl)> {
+    fn media(self) -> Option<(Uuid, MediaControl)> {
         match self {
-            Self::Video(id, control) => Some((id, control)),
+            Self::Media(id, control) => Some((id, control)),
             Self::Animation(..) => None,
         }
     }
@@ -324,24 +332,24 @@ fn board_control_at(
     bottom: f32,
     open_volume: Option<Uuid>,
 ) -> Option<BoardControl> {
-    let video = control_at(images, point, scale, bottom, open_volume);
+    let media = control_at(images, point, scale, bottom, open_volume);
     let animation = animation_row_at(images, animations, point);
-    match (video, animation) {
-        (Some((video_id, video)), Some((animation_id, index))) => {
+    match (media, animation) {
+        (Some((media_id, media)), Some((animation_id, index))) => {
             let depth = |id| images.get(id).map(|image| image.geometry.translation.z);
-            if depth(animation_id) > depth(video_id) {
+            if depth(animation_id) > depth(media_id) {
                 Some(BoardControl::Animation(animation_id, index))
             } else {
-                Some(BoardControl::Video(video_id, video))
+                Some(BoardControl::Media(media_id, media))
             }
         }
-        (Some((id, control)), None) => Some(BoardControl::Video(id, control)),
+        (Some((id, control)), None) => Some(BoardControl::Media(id, control)),
         (None, Some((id, control))) => Some(BoardControl::Animation(id, control)),
         (None, None) => None,
     }
 }
 
-struct VideoSlider {
+struct MediaSlider {
     id: Uuid,
     kind: SliderKind,
     bar: Rect,
@@ -353,7 +361,7 @@ enum SliderKind {
     Volume,
 }
 
-impl VideoSlider {
+impl MediaSlider {
     fn drag_to(&mut self, point: Vec2) {
         let offset = point - self.bar.min;
         let size = self.bar.size();
@@ -366,10 +374,10 @@ impl VideoSlider {
         }
     }
 
-    fn action(&self) -> VideoAction {
+    fn action(&self) -> MediaAction {
         match self.kind {
-            SliderKind::Seek => VideoAction::Seek(self.id, self.fraction),
-            SliderKind::Volume => VideoAction::Volume(self.id, self.fraction),
+            SliderKind::Seek => MediaAction::Seek(self.id, self.fraction),
+            SliderKind::Volume => MediaAction::Volume(self.id, self.fraction),
         }
     }
 }
@@ -399,13 +407,22 @@ enum DragKind {
 struct EditorInput {
     pointer: Option<Vec2>,
     modifiers: ButtonInput<KeyCode>,
+    space_tap: bool,
     /// Where a press on the board started, while the pointer stays near it.
     click: Option<Vec2>,
 }
 
 fn edit_images(
     mut commands: Commands,
-    window: Single<(Entity, &Window, Option<&CursorIcon>), With<PrimaryWindow>>,
+    window: Single<
+        (
+            Entity,
+            &Window,
+            Option<&CursorIcon>,
+            Option<&RawHandleWrapper>,
+        ),
+        With<PrimaryWindow>,
+    >,
     camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
     mut events: MessageReader<WindowEvent>,
     mut images: ResMut<BoardImages>,
@@ -414,7 +431,7 @@ fn edit_images(
     mut clipboard: ResMut<BoardClipboard<Vec<ImageSnapshot>>>,
     mut layers: ResMut<ImageLayers>,
     mut paste_image: MessageWriter<PasteImage>,
-    mut video_action: MessageWriter<VideoAction>,
+    mut media_action: MessageWriter<MediaAction>,
     mut model_action: MessageWriter<ModelAction>,
     (focus, editors, mut shader_mouse, mut shader_history, brush, menu, search, text): (
         Option<Res<InputFocus>>,
@@ -430,13 +447,14 @@ fn edit_images(
     animations: Res<ModelAnimations>,
     mut local: Local<EditorInput>,
 ) {
-    let (window_entity, window, cursor_icon) = *window;
+    let (window_entity, window, cursor_icon, handle) = *window;
     if menu.is_some_and(|menu| menu.blocks_board_input()) {
         events.clear();
         local.pointer = window.cursor_position();
         local.modifiers.reset_all();
+        local.space_tap = false;
         finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
-        selection.hover_video_control(None);
+        selection.hover_media_control(None);
         if cursor_icon.and_then(CursorIcon::as_system) != Some(&SystemCursorIcon::Default) {
             commands
                 .entity(window_entity)
@@ -469,6 +487,7 @@ fn edit_images(
     let EditorInput {
         pointer,
         modifiers,
+        space_tap,
         click,
     } = &mut *local;
     let focused_entity = focus.as_deref().and_then(InputFocus::get);
@@ -512,7 +531,7 @@ fn edit_images(
                         bottom,
                         selection.volume_popup,
                     );
-                    selection.hover_video_control(control.and_then(BoardControl::video));
+                    selection.hover_media_control(control.and_then(BoardControl::media));
                 }
             }
             WindowEvent::CursorLeft(event) if event.window == window_entity => {
@@ -529,11 +548,19 @@ fn edit_images(
                 if event.window == window_entity && !event.focused =>
             {
                 modifiers.reset_all();
+                *space_tap = false;
                 finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
             }
-            WindowEvent::MouseButtonInput(event)
-                if event.window == window_entity && event.button == MouseButton::Left =>
-            {
+            WindowEvent::MouseWheel(event) if event.window == window_entity => {
+                *space_tap = false;
+            }
+            WindowEvent::MouseButtonInput(event) if event.window == window_entity => {
+                if event.state.is_pressed() {
+                    *space_tap = false;
+                }
+                if event.button != MouseButton::Left {
+                    continue;
+                }
                 match event.state {
                     ButtonState::Pressed => {
                         *click = None;
@@ -581,8 +608,8 @@ fn edit_images(
                                 bottom,
                                 selection.volume_popup,
                             ) {
-                                Some(BoardControl::Video(id, control)) => {
-                                    selection.press_video_control(id, control, point);
+                                Some(BoardControl::Media(id, control)) => {
+                                    selection.press_media_control(id, control, point);
                                 }
                                 Some(BoardControl::Animation(id, index)) => {
                                     selection.drag = Some(Drag::ModelAnimation(id, index));
@@ -620,13 +647,13 @@ fn edit_images(
                             );
                         }
                         match &selection.drag {
-                            Some(Drag::VideoPlayback(id))
+                            Some(Drag::PlaybackButton(id))
                                 if focused
                                     && let Some(position) = pointer
                                         .filter(|p| viewport.contains(*p) && !over_search(*p))
-                                    && let Some(BoardControl::Video(
+                                    && let Some(BoardControl::Media(
                                         target,
-                                        VideoControl::Playback,
+                                        MediaControl::Playback,
                                     )) = board_control_at(
                                         &images,
                                         &animations,
@@ -637,7 +664,7 @@ fn edit_images(
                                     )
                                     && target == *id =>
                             {
-                                video_action.write(VideoAction::Toggle(*id));
+                                media_action.write(MediaAction::Toggle(*id));
                             }
                             // A press counts when it is released over the same button.
                             Some(Drag::ModelAnimation(id, index))
@@ -655,8 +682,8 @@ fn edit_images(
                             {
                                 model_action.write(ModelAction::ToggleAnimation(*id, *index));
                             }
-                            Some(Drag::VideoSlider(slider)) => {
-                                video_action.write(slider.action());
+                            Some(Drag::MediaSlider(slider)) => {
+                                media_action.write(slider.action());
                             }
                             _ => {}
                         }
@@ -669,17 +696,27 @@ fn edit_images(
             }
             WindowEvent::KeyboardInput(event) if event.window == window_entity && focused => {
                 if event.key_code == KeyCode::Space {
-                    if event.state == ButtonState::Pressed
-                        && !event.repeat
-                        && !typing
-                        && modifiers.get_pressed().next().is_none()
-                    {
+                    if event.repeat {
+                        continue;
+                    }
+                    let plain = !typing && modifiers.get_pressed().next().is_none();
+                    // On Windows and Linux, wait for release to distinguish a tap from a pan.
+                    if navigation::ENABLED && event.state.is_pressed() {
+                        *space_tap = plain;
+                        continue;
+                    }
+                    let toggle = if navigation::ENABLED {
+                        std::mem::take(space_tap)
+                    } else {
+                        event.state.is_pressed()
+                    };
+                    if toggle && plain {
                         for &id in &selection.images {
                             if images
                                 .get(id)
-                                .is_some_and(ImageSnapshot::has_video_controls)
+                                .is_some_and(ImageSnapshot::has_playback_controls)
                             {
-                                video_action.write(VideoAction::Toggle(id));
+                                media_action.write(MediaAction::Toggle(id));
                             }
                         }
                     }
@@ -732,7 +769,7 @@ fn edit_images(
                                 .collect();
                             if !objects.is_empty() {
                                 objects.sort_unstable_by(ImageSnapshot::compare_depth);
-                                clipboard.copy(objects);
+                                clipboard.copy(objects, handle);
                             }
                         }
                         EditShortcut::Paste => {
@@ -770,6 +807,7 @@ fn edit_images(
 
     if !focused {
         modifiers.reset_all();
+        *space_tap = false;
         finish_drag(&images, &mut history, &mut selection, &mut shader_mouse);
     }
     if let Some(position) = *pointer {
@@ -781,14 +819,14 @@ fn edit_images(
         );
     }
 
-    if let Some(Drag::VideoSlider(
-        slider @ VideoSlider {
+    if let Some(Drag::MediaSlider(
+        slider @ MediaSlider {
             kind: SliderKind::Volume,
             ..
         },
     )) = &selection.drag
     {
-        video_action.write(slider.action());
+        media_action.write(slider.action());
     }
     let point = pointer
         .filter(|p| focused && viewport.contains(*p) && !over_search(*p))
@@ -803,7 +841,7 @@ fn edit_images(
             selection.volume_popup,
         )
     });
-    selection.hover_video_control(control.and_then(BoardControl::video));
+    selection.hover_media_control(control.and_then(BoardControl::media));
     let text_icon = pointer
         .filter(|p| {
             focused && viewport.contains(*p) && !over_search(*p) && selection.drag.is_none()
@@ -967,7 +1005,7 @@ fn cursor_at(
 ) -> SystemCursorIcon {
     match &selection.drag {
         Some(Drag::Marquee { .. }) => SystemCursorIcon::Crosshair,
-        Some(Drag::VideoSlider(_) | Drag::VideoPlayback(_) | Drag::ModelAnimation(..)) => {
+        Some(Drag::MediaSlider(_) | Drag::PlaybackButton(_) | Drag::ModelAnimation(..)) => {
             SystemCursorIcon::Pointer
         }
         Some(Drag::ModelOrbit { .. }) => SystemCursorIcon::Grabbing,
@@ -1080,13 +1118,13 @@ fn apply_drag(
             return;
         }
         Some(Drag::Transform(drag)) => drag,
-        Some(Drag::VideoSlider(slider)) => {
+        Some(Drag::MediaSlider(slider)) => {
             slider.drag_to(point);
             return;
         }
         None
         | Some(
-            Drag::VideoPlayback(_)
+            Drag::PlaybackButton(_)
             | Drag::ModelAnimation(..)
             | Drag::ModelOrbit { .. }
             | Drag::ShaderPreview(_),
@@ -1476,6 +1514,10 @@ pub(super) mod tests {
     }
 
     fn spawn_image(app: &mut App, depth: f32) -> Uuid {
+        spawn_media(app, depth, "assets/img/test.png")
+    }
+
+    fn spawn_media(app: &mut App, depth: f32, path: &str) -> Uuid {
         let id = Uuid::new_v4();
         app.world_mut().resource_mut::<BoardImages>().insert(
             crate::canvas::board_images::ImageSnapshot {
@@ -1484,7 +1526,7 @@ pub(super) mod tests {
                 orbit: Default::default(),
                 code_hidden: false,
                 content: crate::canvas::board_images::ImageContent::Media(Arc::new(ImageAsset {
-                    path: "assets/img/test.png".into(),
+                    path: path.into(),
                     pending: None,
                 })),
                 geometry: ImageGeometry {
@@ -1494,6 +1536,75 @@ pub(super) mod tests {
             },
         );
         id
+    }
+
+    #[test]
+    fn space_tap_toggles_once_and_space_drag_preserves_the_selected_video() {
+        use bevy::input::{
+            mouse::{MouseScrollUnit, MouseWheel},
+            touch::TouchPhase,
+        };
+        let (mut app, window) = test_app(1.0);
+        let space = |app: &mut App, state| key(app, window, KeyCode::Space, Key::Space, state);
+        app.add_systems(Update, navigate_canvas);
+        let id = spawn_media(&mut app, 1.0, "assets/video/test.mp4");
+        app.world_mut()
+            .resource_mut::<ImageSelection>()
+            .select_only(id);
+        let mut actions = app.world().resource::<Messages<MediaAction>>().get_cursor();
+        let mut toggles = |app: &App| {
+            actions
+                .read(app.world().resource::<Messages<MediaAction>>())
+                .filter(|a| matches!(a, MediaAction::Toggle(target) if *target == id))
+                .count()
+        };
+        space(&mut app, ButtonState::Pressed);
+        app.update();
+        assert_eq!(toggles(&app), usize::from(!navigation::ENABLED));
+        space(&mut app, ButtonState::Released);
+        app.update();
+        assert_eq!(toggles(&app), usize::from(navigation::ENABLED));
+        if !navigation::ENABLED {
+            return;
+        }
+        point_at(&mut app, window, 400.0, 300.0);
+        space(&mut app, ButtonState::Pressed);
+        click(&mut app, window, ButtonState::Pressed);
+        app.update();
+        assert_eq!(toggles(&app), 0);
+        point_at(&mut app, window, 420.0, 310.0);
+        space(&mut app, ButtonState::Released);
+        click(&mut app, window, ButtonState::Released);
+        point_at(&mut app, window, 500.0, 380.0);
+        app.update();
+        assert_eq!(toggles(&app), 0);
+        assert_eq!(geometry(app.world(), id).translation, Vec3::Z);
+        assert!(app.world().resource::<ImageSelection>().contains(id));
+        let camera = app
+            .world_mut()
+            .query_filtered::<&Transform, With<CanvasCamera>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(camera.translation, Vec3::new(-20.0, 10.0, 0.0));
+
+        space(&mut app, ButtonState::Pressed);
+        app.world_mut()
+            .write_message(WindowEvent::MouseWheel(MouseWheel {
+                window,
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: 1.0,
+                phase: TouchPhase::Moved,
+            }));
+        space(&mut app, ButtonState::Released);
+        app.update();
+        assert_eq!(toggles(&app), 0);
+        let camera = app
+            .world_mut()
+            .query_filtered::<&Transform, With<CanvasCamera>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(camera.translation, Vec3::new(-20.0, 50.0, 0.0));
     }
 
     #[test]

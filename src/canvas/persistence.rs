@@ -25,7 +25,7 @@ use super::{
     settings_menu::SettingsMenu,
     setup_canvas,
     text::TextBlock,
-    video::is_video,
+    video::{is_audio, is_video},
     window_waker,
     youtube::{YouTubeLink, YouTubeVideo, card_geometry},
 };
@@ -280,6 +280,7 @@ fn load_board(
             })),
             ItemContent::Image { asset }
             | ItemContent::Video { asset, .. }
+            | ItemContent::Audio { asset, .. }
             | ItemContent::Model { asset, .. } => {
                 let asset = assets.entry(asset).or_insert_with(|| {
                     Arc::new(ImageAsset {
@@ -324,6 +325,10 @@ fn load_board(
             content,
             playback: match &item.content {
                 ItemContent::Video { playback, .. } => playback.normalized(),
+                ItemContent::Audio { playback, .. } => super::video::MediaPlayback {
+                    looping: false,
+                    ..playback.normalized()
+                },
                 _ => Default::default(),
             },
             orbit: match &item.content {
@@ -447,8 +452,8 @@ fn autosave_board(
     let flush = closing || exiting;
     let dragging = selection.is_dragging();
     let finished_drag = std::mem::replace(&mut storage.was_dragging, dragging) && !dragging;
-    // Video positions and model views change without checkpoints.
-    storage.dirty |= edited || (flush && (board.has_videos() || board.has_models()));
+    // Playback positions and model views change without checkpoints.
+    storage.dirty |= edited || (flush && (board.has_clips() || board.has_models()));
 
     let queued_edits = storage.dirty;
     let completed = if let Some(result) = storage.completed_save(flush) {
@@ -503,6 +508,10 @@ fn board_snapshot(board: &BoardImages) -> BoardSnapshot {
                     color: block.color,
                     font_size: block.font_size_at(object.geometry),
                 },
+                ImageContent::Media(asset) if is_audio(&asset.path) => ItemContent::Audio {
+                    asset: asset.path.clone(),
+                    playback: object.playback,
+                },
                 ImageContent::Media(asset) if is_video(&asset.path) => ItemContent::Video {
                     asset: asset.path.clone(),
                     playback: object.playback,
@@ -555,10 +564,10 @@ fn write_board(
                 directory.write_images(&path, original, thumbnail.as_ref())?;
             }
             Some(ImagePixels::Gif { bytes, .. }) => directory.write_gif(&path, bytes)?,
-            Some(ImagePixels::Video(preview)) => {
-                let clip = Arc::clone(&preview.clip);
+            Some(ImagePixels::Clip(preview)) => {
+                let preview = preview.clone();
                 drop(pixels);
-                directory.write_video(&path, &clip)?;
+                directory.write_clip(&path, &preview)?;
                 *pending.lock().unwrap() = None;
                 continue;
             }
@@ -629,7 +638,8 @@ mod tests {
         images::{BoardImage, ORIGINALS, PreparedImage, THUMBNAILS, test_gif},
         model::{ModelOrbit, ModelView},
         video::{
-            VideoAction, VideoPlayback, VideoPlayer, add_headless_video_players, write_test_video,
+            MediaAction, MediaPlayback, MediaPlayer, add_headless_players, write_test_audio,
+            write_test_video,
         },
     };
 
@@ -880,6 +890,57 @@ mod tests {
     }
 
     #[test]
+    fn audio_file_position_and_volume_survive_reopening() {
+        let directory = TestDirectory::new();
+        let original = directory.0.join("source.flac");
+        if !write_test_audio(&original) {
+            return;
+        }
+        let expected = fs::read(&original).unwrap();
+        let (mut app, window) = test_app(&directory.0);
+        add_headless_players(&mut app);
+        let asset = PreparedImage::clip(&original, "flac", 1024)
+            .unwrap()
+            .into_asset();
+        fs::remove_file(original).unwrap();
+        let id = Uuid::new_v4();
+        app.world_mut()
+            .resource_mut::<BoardImages>()
+            .insert(ImageSnapshot {
+                id,
+                content: ImageContent::Media(Arc::clone(&asset)),
+                playback: default(),
+                orbit: default(),
+                code_hidden: false,
+                geometry: ImageGeometry {
+                    translation: Vec3::ZERO,
+                    size: Vec2::new(384.0, 88.0),
+                },
+            });
+        app.world_mut().write_message(MediaAction::Seek(id, 0.75));
+        app.world_mut().write_message(MediaAction::Volume(id, 0.25));
+        app.update();
+        flush(&mut app, window);
+        drop(app);
+        let saved = MediaPlayback {
+            position: 1.5,
+            volume: 0.25,
+            looping: false,
+        };
+        assert_eq!(fs::read(directory.0.join(&asset.path)).unwrap(), expected);
+        assert!(matches!(&read_manifest(&directory.0).items[0].content,
+            ItemContent::Audio { asset: path, playback } if *path == asset.path && *playback == saved));
+        let (mut reopened, _) = test_app(&directory.0);
+        add_headless_players(&mut reopened);
+        wait_for_previews(&mut reopened);
+        reopened.update();
+        let world = reopened.world_mut();
+        let player = world.query::<&MediaPlayer>().single(world).unwrap();
+        assert!(!player.is_playing());
+        assert_eq!(player.playback(), saved);
+    }
+
+    #[test]
     fn restores_paused_video_position_and_volume_after_reopening() {
         let directory = TestDirectory::new();
         let original = directory.0.join("source.MP4");
@@ -888,8 +949,8 @@ mod tests {
         }
         let expected = fs::read(&original).unwrap();
         let (mut app, window) = test_app(&directory.0);
-        add_headless_video_players(&mut app);
-        let asset = PreparedImage::video(&original, "mp4", 1024)
+        add_headless_players(&mut app);
+        let asset = PreparedImage::clip(&original, "mp4", 1024)
             .unwrap()
             .into_asset();
         fs::remove_file(&original).unwrap();
@@ -914,14 +975,14 @@ mod tests {
             matches!(&read_manifest(&directory.0).items[0].content, ItemContent::Video { asset: path, playback } if *path == asset.path && playback.is_default())
         );
 
-        let saved = VideoPlayback {
+        let saved = MediaPlayback {
             position: 1.5,
             volume: 0.25,
             looping: false,
         };
-        app.world_mut().write_message(VideoAction::Seek(id, 0.75));
+        app.world_mut().write_message(MediaAction::Seek(id, 0.75));
         app.world_mut()
-            .write_message(VideoAction::Volume(id, saved.volume));
+            .write_message(MediaAction::Volume(id, saved.volume));
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             app.update();
@@ -939,11 +1000,11 @@ mod tests {
         drop(app);
 
         let (mut reopened, reopened_window) = test_app(&directory.0);
-        add_headless_video_players(&mut reopened);
+        add_headless_players(&mut reopened);
         wait_for_previews(&mut reopened);
         assert_eq!(board_image(&reopened, id).geometry, geometry);
         assert_eq!(board_image(&reopened, id).playback, saved);
-        let mut query = reopened.world_mut().query::<(&VideoPlayer, &Sprite)>();
+        let mut query = reopened.world_mut().query::<(&MediaPlayer, &Sprite)>();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let world = reopened.world();
@@ -963,7 +1024,7 @@ mod tests {
             reopened.update();
         }
 
-        reopened.world_mut().write_message(VideoAction::Toggle(id));
+        reopened.world_mut().write_message(MediaAction::Toggle(id));
         let deadline = Instant::now() + Duration::from_secs(3);
         while board_image(&reopened, id).playback.position <= saved.position {
             assert!(

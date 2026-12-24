@@ -45,7 +45,7 @@ pub(super) trait IndexApi: Sync {
 }
 
 impl OpenAi {
-    pub(super) fn from_keychain() -> Result<Option<Self>, ()> {
+    pub(super) fn from_storage() -> Result<Option<Self>, ()> {
         let Some(key) = read_api_key()? else {
             return Ok(None);
         };

@@ -698,6 +698,29 @@ mod tests {
     }
 
     #[test]
+    fn space_drag_with_brush_follows_the_platform_binding() {
+        let (mut app, window, camera) = test_app();
+        key(&mut app, window, KeyCode::KeyB, ButtonState::Pressed);
+        point_at(&mut app, window, 400.0, 300.0);
+        key(&mut app, window, KeyCode::Space, ButtonState::Pressed);
+        button(&mut app, window, ButtonState::Pressed);
+        app.update();
+        point_at(&mut app, window, 430.0, 320.0);
+        button(&mut app, window, ButtonState::Released);
+        key(&mut app, window, KeyCode::Space, ButtonState::Released);
+        app.update();
+        let transform = app.world().get::<Transform>(camera).unwrap();
+        let strokes = app.world().resource::<BoardImages>().iter().count();
+        if crate::canvas::navigation::ENABLED {
+            assert_eq!(transform.translation, Vec3::new(-30.0, 20.0, 0.0));
+            assert_eq!(strokes, 0);
+        } else {
+            assert_eq!(transform.translation, Vec3::ZERO);
+            assert_eq!(strokes, 1);
+        }
+    }
+
+    #[test]
     fn b_picks_the_brush_which_draws_an_undoable_stroke_and_v_the_pointer() {
         let (mut app, window, _) = test_app();
         key(&mut app, window, KeyCode::KeyB, ButtonState::Pressed);

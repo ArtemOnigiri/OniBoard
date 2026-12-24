@@ -33,7 +33,7 @@ fi
 if [ "$identity" = "-" ]; then
     printf '%s\n' \
         'Signing Board.app ad hoc. The signature changes on every rebuild, so macOS asks again' \
-        'for Keychain and microphone access. Add a "Board Local Signing" certificate to avoid that.' >&2
+        'for microphone access. Add a "Board Local Signing" certificate to avoid that.' >&2
 fi
 
 bundle_id=org.board.app
@@ -84,8 +84,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil --convert icns --output "$app/Contents/Resources/AppIcon.icns" "$iconset"
 
-# Keychain items and the microphone permission are tied to this signature, so with a certificate
-# every build is signed with the same certificate and identifier.
+# Use a stable signing identity so microphone permission survives rebuilds.
 if ! codesign --force --sign "$identity" --identifier "$bundle_id" --timestamp=none "$app"; then
     printf 'Board.app could not be signed with "%s". Set BOARD_SIGN_IDENTITY to a code signing certificate in Keychain.\n' "$identity" >&2
     exit 1

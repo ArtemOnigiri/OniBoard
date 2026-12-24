@@ -20,12 +20,14 @@ use bevy::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-const VIDEO_CONTAINERS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg";
+const MEDIA_CONTAINERS: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg,mp3,wav,aac,flac,aiff,caf,asf";
 const MAX_VIDEO_EDGE: u32 = 1280;
 /// Samples quieter than -60 dBFS are treated as silence, so encoder noise in an empty track
 /// does not count as sound.
 const SILENCE_LEVEL: i16 = 33;
 
+pub(in crate::canvas) const AUDIO: &str = "assets/audio";
 pub(in crate::canvas) const VIDEOS: &str = "assets/video";
 
 // Apps opened from Finder or the Dock get only /usr/bin:/bin:/usr/sbin:/sbin in PATH,
@@ -80,6 +82,30 @@ pub(in crate::canvas) fn video_extension(path: &Path) -> Option<&'static str> {
     .find(|known| extension.eq_ignore_ascii_case(known))
 }
 
+pub(in crate::canvas) fn audio_extension(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?;
+    [
+        "mp3", "wav", "wave", "m4a", "m4b", "aac", "flac", "ogg", "oga", "opus", "aif", "aiff",
+        "caf", "wma", "weba",
+    ]
+    .into_iter()
+    .find(|known| extension.eq_ignore_ascii_case(known))
+}
+
+pub(in crate::canvas) fn clip_extension(path: &Path) -> Option<&'static str> {
+    video_extension(path).or_else(|| audio_extension(path))
+}
+
+pub(in crate::canvas) fn is_audio(asset: &str) -> bool {
+    asset
+        .strip_prefix(AUDIO)
+        .is_some_and(|name| name.starts_with('/'))
+}
+
+pub(in crate::canvas) fn is_clip(asset: &str) -> bool {
+    is_video(asset) || is_audio(asset)
+}
+
 pub(in crate::canvas) fn is_video(asset: &str) -> bool {
     asset
         .strip_prefix(VIDEOS)
@@ -87,17 +113,17 @@ pub(in crate::canvas) fn is_video(asset: &str) -> bool {
 }
 
 #[derive(Clone)]
-pub(super) enum VideoFile {
-    Staged(Arc<StagedVideo>),
+pub(super) enum MediaFile {
+    Staged(Arc<StagedMedia>),
     Saved(PathBuf),
 }
 
-impl VideoFile {
+impl MediaFile {
     fn stage(path: &Path, extension: &str) -> io::Result<Self> {
         let location = std::env::temp_dir().join(format!("board-{}.{extension}", Uuid::new_v4()));
         let mut source = File::open(path)?;
         let mut target = File::create_new(&location)?;
-        let staged = Arc::new(StagedVideo(location));
+        let staged = Arc::new(StagedMedia(location));
         let copied = io::copy(&mut source, &mut target);
         drop(target);
         copied?;
@@ -112,29 +138,33 @@ impl VideoFile {
     }
 }
 
-pub(super) struct StagedVideo(PathBuf);
+pub(super) struct StagedMedia(PathBuf);
 
-impl Drop for StagedVideo {
+impl Drop for StagedMedia {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
 
-pub(in crate::canvas) struct VideoClip {
-    file: Mutex<VideoFile>,
-    pub(super) size: UVec2,
+pub(in crate::canvas) struct MediaClip {
+    file: Mutex<MediaFile>,
+    pub(super) video: Option<VideoTrack>,
     pub(super) duration: f64,
-    frame_rate: f64,
     pub(super) has_audio: bool,
 }
 
+pub(super) struct VideoTrack {
+    size: UVec2,
+    frame_rate: f64,
+}
+
 #[derive(Clone)]
-pub(in crate::canvas) struct VideoPreview {
-    pub clip: Arc<VideoClip>,
+pub(in crate::canvas) struct MediaPreview {
+    pub clip: Arc<MediaClip>,
     pub poster: Arc<Image>,
 }
 
-impl VideoPreview {
+impl MediaPreview {
     pub(in crate::canvas) fn import(
         path: &Path,
         extension: &str,
@@ -143,50 +173,74 @@ impl VideoPreview {
         if !fs::metadata(path)?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Expected a regular video file",
+                "Expected a regular media file",
             ));
         }
-        Self::read(VideoFile::stage(path, extension)?, max_size)
+        Self::read(MediaFile::stage(path, extension)?, max_size, None)
     }
 
-    pub(in crate::canvas) fn restore(path: PathBuf, max_size: u32) -> io::Result<Self> {
-        Self::read(VideoFile::Saved(path), max_size)
+    pub(in crate::canvas) fn restore(
+        path: PathBuf,
+        max_size: u32,
+        waveform: Option<Image>,
+    ) -> io::Result<Self> {
+        Self::read(MediaFile::Saved(path), max_size, waveform)
     }
 
-    fn read(file: VideoFile, max_size: u32) -> io::Result<Self> {
-        let information = probe(file.path())?;
-        let longest_edge = information.width.max(information.height);
-        let scale = (f64::from(max_size.min(MAX_VIDEO_EDGE)) / longest_edge).min(1.0);
-        let size = UVec2::new(
-            (information.width * scale).round().max(1.0) as u32,
-            (information.height * scale).round().max(1.0) as u32,
-        );
-        let clip = VideoClip {
-            file: Mutex::new(file),
-            size,
-            duration: information.duration,
-            frame_rate: information.frame_rate,
-            has_audio: information.has_audio,
+    fn read(file: MediaFile, max_size: u32, waveform: Option<Image>) -> io::Result<Self> {
+        let info = probe(file.path())?;
+        let audio = info
+            .streams
+            .iter()
+            .find(|stream| stream.codec_type == "audio");
+        let (video, duration, poster) = if audio_extension(file.path()).is_some() {
+            // Album artwork is an attached picture, not a video to play.
+            let stream = audio.ok_or_else(|| io::Error::other("No audio stream found"))?;
+            let duration = info.duration(stream)?;
+            let poster = match waveform {
+                Some(image) => image,
+                None => super::waveform::decode(file.clone(), duration, max_size)?,
+            };
+            (None, duration, poster)
+        } else {
+            let stream = info
+                .streams
+                .iter()
+                .find(|stream| stream.codec_type == "video" && stream.disposition.attached_pic == 0)
+                .ok_or_else(|| io::Error::other("No video stream found"))?;
+            let duration = info.duration(stream)?;
+            let track = VideoTrack::new(stream, max_size)?;
+            let pixels =
+                checked_output(track.video_command(file.path(), 0.0, true, false), "ffmpeg")?;
+            if pixels.len() != track.size.x as usize * track.size.y as usize * 4 {
+                return Err(io::Error::other(
+                    "FFmpeg could not decode the first video frame",
+                ));
+            }
+            let poster = track.image(pixels);
+            (Some(track), duration, poster)
         };
-        let file = clip.file();
-        let pixels = checked_output(clip.video_command(file.path(), 0.0, true, false), "ffmpeg")?;
-        if pixels.len() != size.x as usize * size.y as usize * 4 {
-            return Err(io::Error::other(
-                "FFmpeg could not decode the first video frame",
-            ));
-        }
         Ok(Self {
-            poster: Arc::new(clip.image(pixels)),
-            clip: Arc::new(clip),
+            poster: Arc::new(poster),
+            clip: Arc::new(MediaClip {
+                file: Mutex::new(file),
+                video,
+                duration,
+                has_audio: audio.is_some(),
+            }),
         })
     }
 }
 
-impl VideoClip {
+impl MediaClip {
     pub(in crate::canvas) fn copy_to(&self, target: &mut File) -> io::Result<()> {
         let file = self.file();
         io::copy(&mut File::open(file.path())?, target)?;
         Ok(())
+    }
+
+    pub(in crate::canvas) fn audio_only(&self) -> bool {
+        self.video.is_none()
     }
 
     /// Whether the audio track that playback uses has anything audible. Stops decoding at the
@@ -233,16 +287,53 @@ impl VideoClip {
     }
 
     pub(in crate::canvas) fn mark_saved(&self, path: PathBuf) {
-        *self.file.lock().unwrap() = VideoFile::Saved(path);
+        *self.file.lock().unwrap() = MediaFile::Saved(path);
     }
 
-    pub(super) fn file(&self) -> VideoFile {
+    pub(super) fn file(&self) -> MediaFile {
         self.file.lock().unwrap().clone()
     }
 
     pub(super) fn decode_start(&self, position: f64) -> f64 {
         // A seek at the end still needs a timestamp before the final frame.
-        position.min((self.duration - 1.0 / self.frame_rate).max(0.0))
+        self.video.as_ref().map_or(position, |track| {
+            position.min((self.duration - 1.0 / track.frame_rate).max(0.0))
+        })
+    }
+}
+
+impl VideoTrack {
+    fn new(video: &Stream, max_size: u32) -> io::Result<Self> {
+        let dimensions = video
+            .width
+            .zip(video.height)
+            .filter(|&(width, height)| width != 0 && height != 0)
+            .ok_or_else(|| io::Error::other("Invalid video dimensions"))?;
+        let pixel_aspect = ratio(video.sample_aspect_ratio.as_deref(), ':').unwrap_or(1.0);
+        let (mut width, mut height) = (
+            f64::from(dimensions.0) * pixel_aspect,
+            f64::from(dimensions.1),
+        );
+        let rotation = video
+            .side_data_list
+            .iter()
+            .find_map(|side_data| side_data.rotation)
+            .unwrap_or_default()
+            .to_radians();
+        (width, height) = (
+            width * rotation.cos().abs() + height * rotation.sin().abs(),
+            width * rotation.sin().abs() + height * rotation.cos().abs(),
+        );
+        let scale = (f64::from(max_size.min(MAX_VIDEO_EDGE)) / width.max(height)).min(1.0);
+        Ok(Self {
+            size: UVec2::new(
+                (width * scale).round().max(1.0) as u32,
+                (height * scale).round().max(1.0) as u32,
+            ),
+            frame_rate: ratio(video.avg_frame_rate.as_deref(), '/')
+                .unwrap_or(30.0)
+                .clamp(1.0, 30.0),
+        })
     }
 
     pub(super) fn image(&self, pixels: Vec<u8>) -> Image {
@@ -315,15 +406,21 @@ struct Container {
     duration: Option<String>,
 }
 
-struct VideoInformation {
-    width: f64,
-    height: f64,
-    duration: f64,
-    frame_rate: f64,
-    has_audio: bool,
+impl Probe {
+    fn duration(&self, stream: &Stream) -> io::Result<f64> {
+        [&stream.duration, &self.format.duration]
+            .into_iter()
+            .filter_map(|duration| duration.as_ref()?.parse::<f64>().ok())
+            .find(|duration| {
+                duration.is_finite()
+                    && *duration > 0.0
+                    && Duration::try_from_secs_f64(*duration).is_ok()
+            })
+            .ok_or_else(|| io::Error::other("Media duration is unavailable"))
+    }
 }
 
-fn probe(path: &Path) -> io::Result<VideoInformation> {
+fn probe(path: &Path) -> io::Result<Probe> {
     let mut command = MediaTool::Ffprobe.command();
     command
         .args([
@@ -332,7 +429,7 @@ fn probe(path: &Path) -> io::Result<VideoInformation> {
             "-protocol_whitelist",
             "file",
             "-format_whitelist",
-            VIDEO_CONTAINERS,
+            MEDIA_CONTAINERS,
             "-show_streams",
             "-show_format",
             "-of",
@@ -340,53 +437,9 @@ fn probe(path: &Path) -> io::Result<VideoInformation> {
             "-i",
         ])
         .arg(path);
-    let result: Probe = serde_json::from_slice(&checked_output(command, "ffprobe")?)?;
-    let video = result
-        .streams
-        .iter()
-        .find(|stream| stream.codec_type == "video" && stream.disposition.attached_pic == 0)
-        .ok_or_else(|| io::Error::other("No video stream found"))?;
-    let dimensions = video
-        .width
-        .zip(video.height)
-        .filter(|&(width, height)| width != 0 && height != 0)
-        .ok_or_else(|| io::Error::other("Invalid video dimensions"))?;
-    let pixel_aspect = ratio(video.sample_aspect_ratio.as_deref(), ':').unwrap_or(1.0);
-    let (mut width, mut height) = (
-        f64::from(dimensions.0) * pixel_aspect,
-        f64::from(dimensions.1),
-    );
-    let rotation = video
-        .side_data_list
-        .iter()
-        .find_map(|side_data| side_data.rotation)
-        .unwrap_or_default()
-        .to_radians();
-    (width, height) = (
-        width * rotation.cos().abs() + height * rotation.sin().abs(),
-        width * rotation.sin().abs() + height * rotation.cos().abs(),
-    );
-    let duration = [&video.duration, &result.format.duration]
-        .into_iter()
-        .filter_map(|duration| duration.as_ref()?.parse::<f64>().ok())
-        .find(|duration| {
-            duration.is_finite()
-                && *duration > 0.0
-                && Duration::try_from_secs_f64(*duration).is_ok()
-        })
-        .ok_or_else(|| io::Error::other("Video duration is unavailable"))?;
-    Ok(VideoInformation {
-        width,
-        height,
-        duration,
-        frame_rate: ratio(video.avg_frame_rate.as_deref(), '/')
-            .unwrap_or(30.0)
-            .clamp(1.0, 30.0),
-        has_audio: result
-            .streams
-            .iter()
-            .any(|stream| stream.codec_type == "audio"),
-    })
+    Ok(serde_json::from_slice(&checked_output(
+        command, "ffprobe",
+    )?)?)
 }
 
 fn ratio(value: Option<&str>, separator: char) -> Option<f64> {
@@ -427,7 +480,7 @@ fn ffmpeg_command(path: &Path, position: f64, looping: bool) -> Command {
             "-protocol_whitelist",
             "file",
             "-format_whitelist",
-            VIDEO_CONTAINERS,
+            MEDIA_CONTAINERS,
             "-threads",
             "2",
             "-filter_threads",
@@ -443,11 +496,15 @@ fn ffmpeg_command(path: &Path, position: f64, looping: bool) -> Command {
 pub(super) struct MediaProcess {
     child: Child,
     // Keep an imported file alive even when its saved copy takes over.
-    _file: VideoFile,
+    _file: MediaFile,
 }
 
 impl MediaProcess {
-    pub(super) fn spawn(mut command: Command, file: VideoFile) -> io::Result<(Self, ChildStdout)> {
+    pub(super) fn succeeded(&mut self) -> io::Result<bool> {
+        Ok(self.child.wait()?.success())
+    }
+
+    pub(super) fn spawn(mut command: Command, file: MediaFile) -> io::Result<(Self, ChildStdout)> {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -490,7 +547,7 @@ pub(super) struct FrameDecoder {
 
 impl FrameDecoder {
     pub(super) fn start(
-        clip: &VideoClip,
+        clip: &MediaClip,
         position: f64,
         playing: bool,
         looping: bool,
@@ -499,11 +556,15 @@ impl FrameDecoder {
         let looping = playing && looping;
         let start = clip.decode_start(position);
         let file = clip.file();
-        let command = clip.video_command(file.path(), start, !playing, looping);
+        let track = clip
+            .video
+            .as_ref()
+            .expect("video frame decoder needs a video track");
+        let command = track.video_command(file.path(), start, !playing, looping);
         let (process, mut reader) = MediaProcess::spawn(command, file)?;
-        let size = clip.size;
+        let size = track.size;
         let duration = clip.duration;
-        let frame_rate = clip.frame_rate;
+        let frame_rate = track.frame_rate;
         let update = Arc::new(Mutex::new(FrameUpdate::default()));
         let posted = Arc::clone(&update);
         let canceled = Arc::new(AtomicBool::new(false));
@@ -583,7 +644,7 @@ fn wait_until(start: Instant, elapsed: f64, stopping: &AtomicBool) {
 }
 
 #[cfg(test)]
-pub(in crate::canvas) fn write_test_video(path: &Path) -> bool {
+fn media_tools_available() -> bool {
     for tool in [MediaTool::Ffmpeg, MediaTool::Ffprobe] {
         if tool
             .command()
@@ -593,6 +654,36 @@ pub(in crate::canvas) fn write_test_video(path: &Path) -> bool {
         {
             return false;
         }
+    }
+    true
+}
+
+#[cfg(test)]
+pub(in crate::canvas) fn write_test_audio(path: &Path) -> bool {
+    if !media_tools_available() {
+        return false;
+    }
+    let mut command = MediaTool::Ffmpeg.command();
+    command
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=mono",
+            "-t",
+            "2",
+        ])
+        .arg(path);
+    checked_output(command, "ffmpeg").unwrap();
+    true
+}
+
+#[cfg(test)]
+pub(in crate::canvas) fn write_test_video(path: &Path) -> bool {
+    if !media_tools_available() {
+        return false;
     }
     let mut command = MediaTool::Ffmpeg.command();
     command
@@ -666,7 +757,7 @@ mod tests {
             if !write_clip(&path, audio) {
                 return;
             }
-            let preview = VideoPreview::restore(path.clone(), 1024).unwrap();
+            let preview = MediaPreview::restore(path.clone(), 1024, None).unwrap();
             assert_eq!(preview.clip.has_sound(), sound, "{audio:?}");
             fs::remove_file(path).unwrap();
         }

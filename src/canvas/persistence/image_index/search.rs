@@ -43,7 +43,7 @@ pub(in crate::canvas) fn search_images(
     if indexed.clone().next().is_none() {
         return Ok(SearchOutcome::NoIndexedImages);
     }
-    let api = OpenAi::from_keychain()
+    let api = OpenAi::from_storage()
         .map_err(|()| "Could not read the OpenAI API key.")?
         .ok_or("OpenAI API key missing.")?;
     if cancelled() {

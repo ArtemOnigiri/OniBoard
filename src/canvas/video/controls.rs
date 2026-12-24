@@ -6,7 +6,7 @@ use bevy::{
 };
 use uuid::Uuid;
 
-use super::VideoPlayer;
+use super::MediaPlayer;
 use crate::canvas::{
     CanvasCamera, board_images::BoardImages, image_editing::ImageSelection, images::BoardImage,
     quad_tree::Bounds,
@@ -101,7 +101,7 @@ impl ControlLayout {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(in crate::canvas) enum VideoControl {
+pub(in crate::canvas) enum MediaControl {
     Playback,
     Seek(Rect),
     Speaker,
@@ -114,8 +114,8 @@ pub(in crate::canvas) fn control_at(
     scale: f32,
     viewport_bottom: f32,
     open_volume: Option<Uuid>,
-) -> Option<(Uuid, VideoControl)> {
-    if !board.has_videos() {
+) -> Option<(Uuid, MediaControl)> {
+    if !board.has_clips() {
         return None;
     }
     let reach = control_reach(scale, open_volume.is_some());
@@ -124,17 +124,17 @@ pub(in crate::canvas) fn control_at(
     let (item, control) = board
         .query(search)
         .into_iter()
-        .filter(|item| item.has_video_controls())
+        .filter(|item| item.has_playback_controls())
         .filter_map(|item| {
             let layout = ControlLayout::new(item.geometry.rect(), scale, viewport_bottom);
             let control = if layout.speaker.contains(point) {
-                VideoControl::Speaker
+                MediaControl::Speaker
             } else if layout.playback.contains(point) {
-                VideoControl::Playback
+                MediaControl::Playback
             } else if open_volume == Some(item.id) && layout.popup.contains(point) {
-                VideoControl::Volume(layout.volume)
+                MediaControl::Volume(layout.volume)
             } else if layout.timeline_hit.contains(point) {
-                VideoControl::Seek(layout.timeline)
+                MediaControl::Seek(layout.timeline)
             } else {
                 return None;
             };
@@ -160,14 +160,14 @@ pub(super) struct ControlIcons {
     pause: Handle<Image>,
 }
 
-pub(super) fn sync_video_controls(
+pub(super) fn sync_media_controls(
     mut commands: Commands,
     camera: Single<(&Transform, &Projection), With<CanvasCamera>>,
     window: Single<&Window, With<PrimaryWindow>>,
     selection: Res<ImageSelection>,
     mut icons: Local<Option<ControlIcons>>,
     mut textures: ResMut<Assets<Image>>,
-    mut players: Query<(Entity, &BoardImage, &Transform, &Sprite, &mut VideoPlayer)>,
+    mut players: Query<(Entity, &BoardImage, &Transform, &Sprite, &mut MediaPlayer)>,
     mut controls: Query<
         (&mut Transform, &mut Sprite, &mut Visibility),
         (Without<BoardImage>, Without<CanvasCamera>),
@@ -178,7 +178,7 @@ pub(super) fn sync_video_controls(
     };
     let scale = projection.scale;
     let viewport_bottom = camera.translation.y - window.height() * scale * 0.5;
-    let seek = selection.video_seek();
+    let seek = selection.media_seek();
     let open_volume = selection.volume_popup();
     for (entity, object, transform, sprite, mut player) in &mut players {
         let Some(size) = sprite.custom_size.filter(|_| !player.looping) else {

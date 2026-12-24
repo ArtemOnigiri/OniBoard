@@ -1,5 +1,5 @@
-mod keychain;
-pub(super) use keychain::read as read_api_key;
+mod credentials;
+pub(super) use credentials::read as read_api_key;
 
 use bevy::{
     clipboard::Clipboard,
@@ -14,13 +14,14 @@ use bevy::{
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{CanvasCamera, SHORTCUT_MODIFIERS, setup_canvas};
-use keychain::Status;
+use credentials::Status;
 
 pub(super) fn api_key_available() -> Result<bool, &'static str> {
-    match keychain::status() {
+    match credentials::status() {
         Status::Saved => Ok(true),
         Status::Missing => Ok(false),
-        Status::Unavailable => Err(keychain::UNAVAILABLE),
+        Status::Invalid => Err(credentials::INVALID),
+        Status::Unavailable => Err(credentials::UNAVAILABLE),
     }
 }
 
@@ -107,10 +108,10 @@ impl SettingsMenu {
     }
 
     fn save(&mut self) {
-        if self.status != Status::Missing || self.key.is_empty() {
+        if !self.status.accepts_key() || self.key.is_empty() {
             return;
         }
-        if keychain::save(&self.key) {
+        if credentials::save(&self.key) {
             self.key_revision = self.key_revision.wrapping_add(1);
             self.clear_entry();
             self.status = Status::Saved;
@@ -121,14 +122,17 @@ impl SettingsMenu {
     }
 
     fn remove(&mut self) {
-        if self.status != Status::Saved {
+        if !matches!(self.status, Status::Saved | Status::Invalid) {
             return;
         }
-        if keychain::remove() {
-            self.key_revision = self.key_revision.wrapping_add(1);
+        let removed = credentials::remove();
+        self.key_revision = self.key_revision.wrapping_add(1);
+        self.clear_entry();
+        if removed {
             self.status = Status::Missing;
             self.error = None;
         } else {
+            self.status = credentials::status();
             self.error = Some("Could not remove the API key.");
         }
     }
@@ -207,10 +211,10 @@ fn read_menu_input(
                         menu.close();
                     } else {
                         focus.clear();
-                        menu.status = keychain::status();
+                        menu.status = credentials::status();
                         menu.open = true;
                     }
-                } else if menu.open && menu.status == Status::Missing {
+                } else if menu.open && menu.status.accepts_key() {
                     edit_entry(&mut menu, key, &modifiers, &mut clipboard);
                 }
             }
@@ -407,13 +411,14 @@ fn sync_menu(
     let status = menu.error.or(match menu.status {
         Status::Missing => None,
         Status::Saved => Some("API key saved."),
-        Status::Unavailable => Some(keychain::UNAVAILABLE),
+        Status::Invalid => Some(credentials::INVALID),
+        Status::Unavailable => Some(credentials::UNAVAILABLE),
     });
     for (element, node, text) in &mut elements {
         let visible = match element {
             MenuElement::Root => menu.open,
-            MenuElement::Entry | MenuElement::Save => menu.status == Status::Missing,
-            MenuElement::Remove => menu.status == Status::Saved,
+            MenuElement::Entry | MenuElement::Save => menu.status.accepts_key(),
+            MenuElement::Remove => matches!(menu.status, Status::Saved | Status::Invalid),
             MenuElement::Status => {
                 if let Some(mut text) = text {
                     text.set_if_neq(Text::new(status.unwrap_or_default()));

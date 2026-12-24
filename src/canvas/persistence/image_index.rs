@@ -268,7 +268,7 @@ fn run(
             directory,
             &path,
             &publish_descriptions,
-            OpenAi::from_keychain,
+            OpenAi::from_storage,
         );
         next_event = match wait {
             Some(wait) => match events.recv_timeout(wait) {
@@ -361,7 +361,7 @@ impl<A: IndexApi> Worker<A> {
             match load_api() {
                 Ok(api) => self.api = api,
                 Err(()) => {
-                    warn!("Could not read the OpenAI API key from Keychain");
+                    warn!("Could not read the OpenAI API key from storage");
                     self.tried_credentials = false;
                     return Some(RETRY_DELAY);
                 }

@@ -30,7 +30,7 @@ use super::{
     settings_menu::{SettingsMenu, api_key_available},
     setup_canvas,
     shader::ShaderEditor,
-    video::is_video,
+    video::is_clip,
     window_waker,
 };
 pub(super) use camera::CameraFlight;
@@ -71,12 +71,6 @@ impl VoiceSearch {
                 && position.x < panel::width(window_width, status)
                 && panel::height(status).is_none_or(|height| position.y < height)
         })
-    }
-
-    pub(super) fn covers_cursor(&self, window: &Window) -> bool {
-        window
-            .cursor_position()
-            .is_some_and(|position| self.covers(position, window.width()))
     }
 
     fn width(&self, window: &Window) -> f32 {
@@ -323,7 +317,7 @@ fn submit(
         .iter()
         .filter_map(|item| {
             let asset = &item.media()?.path;
-            (!is_model(asset) && !is_video(asset)).then(|| (item.id, asset.clone()))
+            (!is_model(asset) && !is_clip(asset)).then(|| (item.id, asset.clone()))
         })
         .collect();
     let (sender, response) = mpsc::channel();

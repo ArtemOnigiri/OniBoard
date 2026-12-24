@@ -38,7 +38,7 @@ use super::{
     history::{ImageEdit, ImageHistory},
     image_editing::EditImages,
     model::{MODEL_DISPLAY_SIZE, MODELS, ModelFile, model_extension, read_model},
-    video::{VIDEOS, VideoPlayback, VideoPreview, video_extension},
+    video::{AUDIO, MediaPlayback, MediaPreview, VIDEOS, clip_extension},
     window_waker,
     youtube::{self, FetchedVideo, YouTubeLink, YouTubeVideo},
 };
@@ -74,14 +74,14 @@ pub(super) enum ImagePixels {
         bytes: Vec<u8>,
         animation: Arc<GifAnimation>,
     },
-    Video(VideoPreview),
+    Clip(MediaPreview),
     Model(Arc<ModelFile>),
 }
 
 pub(super) enum PreviewPixels {
     Static(Image, bool),
     Gif(Arc<GifAnimation>),
-    Video(VideoPreview),
+    Clip(MediaPreview),
     Model(Arc<ModelFile>),
 }
 
@@ -90,7 +90,7 @@ impl ImagePixels {
         match self {
             Self::Static { original, .. } => original.size(),
             Self::Gif { animation, .. } => animation.size(),
-            Self::Video(preview) => preview.poster.size(),
+            Self::Clip(preview) => preview.poster.size(),
             Self::Model(_) => MODEL_DISPLAY_SIZE,
         }
     }
@@ -106,7 +106,7 @@ impl ImagePixels {
                 thumbnail.is_some(),
             )),
             Self::Gif { animation, .. } => Some(PreviewPixels::Gif(Arc::clone(animation))),
-            Self::Video(preview) => Some(PreviewPixels::Video(preview.clone())),
+            Self::Clip(preview) => Some(PreviewPixels::Clip(preview.clone())),
             Self::Model(file) => Some(PreviewPixels::Model(Arc::clone(file))),
         }
     }
@@ -144,10 +144,16 @@ impl PreparedImage {
         })
     }
 
-    pub(super) fn video(path: &Path, extension: &str, max_size: u32) -> io::Result<Self> {
+    pub(super) fn clip(path: &Path, extension: &str, max_size: u32) -> io::Result<Self> {
+        let preview = MediaPreview::import(path, extension, max_size)?;
+        let folder = if preview.clip.audio_only() {
+            AUDIO
+        } else {
+            VIDEOS
+        };
         Ok(Self {
-            asset: format!("{VIDEOS}/{}.{extension}", Uuid::new_v4()),
-            pixels: ImagePixels::Video(VideoPreview::import(path, extension, max_size)?),
+            asset: format!("{folder}/{}.{extension}", Uuid::new_v4()),
+            pixels: ImagePixels::Clip(preview),
         })
     }
 
@@ -274,10 +280,10 @@ impl ImageSource {
                 .inspect_err(|error| warn!("Could not paste GIF: {error}"))
                 .ok(),
             Self::File(path) => {
-                if let Some(extension) = video_extension(&path) {
-                    PreparedImage::video(&path, extension, max_size)
+                if let Some(extension) = clip_extension(&path) {
+                    PreparedImage::clip(&path, extension, max_size)
                         .inspect_err(|error| {
-                            warn!("Could not import video {}: {error}", path.display())
+                            warn!("Could not import media {}: {error}", path.display())
                         })
                         .ok()
                 } else if let Some(extension) = model_extension(&path) {
@@ -298,8 +304,7 @@ impl ImageSource {
             Self::YouTube(_) => unreachable!("handled above"),
         }?;
         // Only a video without sound may be shown as a GIF.
-        let silent_video =
-            matches!(&image.pixels, ImagePixels::Video(preview) if !preview.clip.has_sound());
+        let silent_video = matches!(&image.pixels, ImagePixels::Clip(preview) if !preview.clip.audio_only() && !preview.clip.has_sound());
         Some(PreparedPlacement {
             position,
             image,
@@ -564,7 +569,7 @@ impl PreparedPlacement {
         let snapshot = ImageSnapshot {
             id: Uuid::new_v4(),
             content,
-            playback: VideoPlayback {
+            playback: MediaPlayback {
                 looping,
                 ..default()
             },
@@ -793,6 +798,36 @@ mod tests {
             .get(&sprite.image)
             .unwrap();
         assert_eq!(&asset.data.as_ref().unwrap()[..4], &pixel);
+    }
+
+    #[test]
+    fn dropped_and_pasted_audio_skip_the_silent_video_dialog() {
+        let path = std::env::temp_dir().join(format!("board-audio-{}.MP3", Uuid::new_v4()));
+        if !crate::canvas::video::write_test_audio(&path) {
+            return;
+        }
+        let (mut app, importer) = test_app(Window::default(), Transform::IDENTITY, 1.0);
+        let window = primary_window(app.world_mut());
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: path.clone(),
+        });
+        app.update();
+        importer.finish_import();
+        app.update();
+        press_paste_source(&mut app, ImageSource::File(path.clone()));
+        importer.finish_import();
+        fs::remove_file(path).unwrap();
+        app.update();
+
+        let board = app.world().resource::<BoardImages>();
+        assert_eq!(board.iter().count(), 2);
+        for item in board.iter() {
+            assert!(item.has_playback_controls());
+            let path = &item.media().unwrap().path;
+            assert!(path.starts_with("assets/audio/") && path.ends_with(".mp3"));
+            assert_eq!(item.geometry.size, Vec2::new(384.0, 88.0));
+        }
     }
 
     #[test]

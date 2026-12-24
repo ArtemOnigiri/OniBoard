@@ -1,4 +1,4 @@
-use bevy::prelude::*;
+use bevy::{prelude::*, window::RawHandleWrapper};
 use uuid::Uuid;
 
 #[derive(Resource)]
@@ -17,11 +17,14 @@ impl<T: Send + Sync + 'static> Default for BoardClipboard<T> {
 }
 
 impl<T: Send + Sync + 'static> BoardClipboard<T> {
-    pub(super) fn copy(&mut self, objects: T) {
+    pub(super) fn copy(&mut self, objects: T, _window: Option<&RawHandleWrapper>) {
         let token = Uuid::new_v4();
         // Keep snapshots and their shared assets in memory. The system clipboard only
         // identifies the current copy so a later external copy can take precedence.
         let written = match &mut self.marker {
+            #[cfg(target_os = "windows")]
+            ClipboardMarker::System(clipboard) => clipboard.write(token, _window),
+            #[cfg(not(target_os = "windows"))]
             ClipboardMarker::System(clipboard) => clipboard.write(token),
             #[cfg(test)]
             ClipboardMarker::Memory(marker) => {
@@ -105,13 +108,20 @@ impl SystemClipboard {
 
 #[cfg(target_os = "windows")]
 impl SystemClipboard {
-    fn write(&mut self, token: Uuid) -> bool {
+    fn write(&mut self, token: Uuid, window: Option<&RawHandleWrapper>) -> bool {
         use clipboard_win::{Clipboard, raw};
+        use wgpu::rwh::RawWindowHandle;
 
+        // raw::set empties the clipboard first. Win32 needs an owner for the
+        // following SetClipboardData, so never clear it without a live HWND.
+        let Some(RawWindowHandle::Win32(handle)) = window.map(RawHandleWrapper::get_window_handle)
+        else {
+            return false;
+        };
         let Some(format) = raw::register_format(BOARD_OBJECTS_FORMAT) else {
             return false;
         };
-        let Ok(_clipboard) = Clipboard::new_attempts(3) else {
+        let Ok(_clipboard) = Clipboard::new_attempts_for(handle.hwnd.get() as *mut _, 3) else {
             return false;
         };
         raw::set(format.get(), token.as_bytes()).is_ok()

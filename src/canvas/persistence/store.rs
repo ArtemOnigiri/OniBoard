@@ -16,7 +16,9 @@ use super::super::images::{
     read_gif_bytes, render_texture,
 };
 use super::super::model::{MODELS, ModelFile, ModelOrbit, is_model, model_extension};
-use super::super::video::{VIDEOS, VideoClip, VideoPlayback, VideoPreview, video_extension};
+use super::super::video::{
+    AUDIO, MediaPlayback, MediaPreview, VIDEOS, audio_extension, is_audio, is_clip, video_extension,
+};
 use super::super::youtube::YouTubeLink;
 
 const FORMAT_VERSION: u32 = 1;
@@ -79,7 +81,10 @@ impl BoardDocument {
                     }
                 }
                 ItemContent::Video { asset, .. } => {
-                    video_name(asset)?;
+                    clip_name(asset, false)?;
+                }
+                ItemContent::Audio { asset, .. } => {
+                    clip_name(asset, true)?;
                 }
                 ItemContent::Model { asset, .. } => {
                     model_name(asset)?;
@@ -131,8 +136,13 @@ pub(super) enum ItemContent {
     },
     Video {
         asset: String,
-        #[serde(default, skip_serializing_if = "VideoPlayback::is_default")]
-        playback: VideoPlayback,
+        #[serde(default, skip_serializing_if = "MediaPlayback::is_default")]
+        playback: MediaPlayback,
+    },
+    Audio {
+        asset: String,
+        #[serde(default, skip_serializing_if = "MediaPlayback::is_default")]
+        playback: MediaPlayback,
     },
     Model {
         asset: String,
@@ -239,7 +249,7 @@ impl BoardDirectory {
             .truncate(false)
             .open(root.join(".lock"))?;
         lock.try_lock()?;
-        for folder in ["assets", ORIGINALS, THUMBNAILS, VIDEOS, MODELS] {
+        for folder in ["assets", ORIGINALS, THUMBNAILS, VIDEOS, AUDIO, MODELS] {
             let path = root.join(folder);
             fs::create_dir_all(&path)?;
             if !fs::symlink_metadata(path)?.is_dir() {
@@ -306,11 +316,23 @@ impl BoardDirectory {
     }
 
     pub(super) fn read_preview(&self, asset: &str, max_size: u32) -> Result<PreviewPixels> {
-        if super::super::video::is_video(asset) {
-            video_name(asset)?;
+        if is_clip(asset) {
+            let audio = is_audio(asset);
+            let name = clip_name(asset, audio)?;
             let path = self.root.join(asset);
             require_file(&path)?;
-            return Ok(PreviewPixels::Video(VideoPreview::restore(path, max_size)?));
+            let cache = self.root.join(THUMBNAILS).join(format!("{name}.png"));
+            let waveform = if audio && file_exists(&cache)? {
+                read_png(&cache, max_size).ok()
+            } else {
+                None
+            };
+            let regenerate = audio && waveform.is_none() && !self.is_read_only();
+            let preview = MediaPreview::restore(path, max_size, waveform)?;
+            if regenerate {
+                write_png(&cache, &preview.poster)?;
+            }
+            return Ok(PreviewPixels::Clip(preview));
         }
         if is_model(asset) {
             model_name(asset)?;
@@ -372,8 +394,15 @@ impl BoardDirectory {
         Ok(())
     }
 
-    pub(super) fn write_video(&self, asset: &str, clip: &VideoClip) -> Result<()> {
-        video_name(asset)?;
+    pub(super) fn write_clip(&self, asset: &str, preview: &MediaPreview) -> Result<()> {
+        let clip = &preview.clip;
+        let name = clip_name(asset, clip.audio_only())?;
+        if clip.audio_only() {
+            let cache = self.root.join(THUMBNAILS).join(format!("{name}.png"));
+            if !file_exists(&cache)? {
+                write_png(&cache, &preview.poster)?;
+            }
+        }
         let path = self.root.join(asset);
         if !file_exists(&path)? {
             atomic_write(&path, |file| Ok(clip.copy_to(file)?))?;
@@ -494,16 +523,22 @@ fn valid_image_name(filename: &str) -> bool {
     })
 }
 
-fn video_name(asset: &str) -> io::Result<&str> {
+fn clip_name(asset: &str, audio: bool) -> io::Result<&str> {
     asset
         .rsplit_once('/')
-        .filter(|&(folder, name)| folder == VIDEOS && video_extension(Path::new(name)).is_some())
+        .filter(|&(folder, name)| {
+            if audio {
+                folder == AUDIO && audio_extension(Path::new(name)).is_some()
+            } else {
+                folder == VIDEOS && video_extension(Path::new(name)).is_some()
+            }
+        })
         .map(|(_, name)| name)
         .filter(|name| {
             name.rsplit_once('.')
                 .is_some_and(|(stem, _)| valid_asset_stem(stem))
         })
-        .ok_or_else(|| invalid(format!("invalid video path: {asset}")))
+        .ok_or_else(|| invalid(format!("invalid media path: {asset}")))
 }
 
 fn model_name(asset: &str) -> io::Result<&str> {

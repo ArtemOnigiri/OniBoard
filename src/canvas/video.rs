@@ -1,13 +1,12 @@
 mod audio;
 mod controls;
 mod decoder;
+mod waveform;
 
 use std::sync::Arc;
 
 use bevy::{
-    audio::{AddAudioSource, Volume},
-    prelude::*,
-    winit::EventLoopProxyWrapper,
+    audio::AddAudioSource, prelude::*, window::RequestRedraw, winit::EventLoopProxyWrapper,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,25 +16,28 @@ use super::{
     images::BoardImage,
     window_waker,
 };
-use audio::VideoAudio;
-use controls::{CONTROL_COUNT, sync_video_controls};
-use decoder::{DecodeEnd, FrameDecoder, MediaProcess};
+use audio::{AudioOutput, AudioTrack, StreamAudio};
+use controls::{CONTROL_COUNT, sync_media_controls};
+use decoder::{DecodeEnd, FrameDecoder};
 
 pub(super) use controls::{
-    VideoControl, control_at, control_icon, control_reach, controls_bounds, pause_distance,
+    MediaControl, control_at, control_icon, control_reach, controls_bounds, pause_distance,
     play_distance,
 };
+pub(super) use decoder::{
+    AUDIO, MediaClip, MediaPreview, VIDEOS, audio_extension, clip_extension, is_audio, is_clip,
+    is_video, video_extension,
+};
 #[cfg(test)]
-pub(super) use decoder::write_test_video;
-pub(super) use decoder::{VIDEOS, VideoClip, VideoPreview, is_video, video_extension};
+pub(super) use decoder::{write_test_audio, write_test_video};
 
 pub(super) struct VideoPlugin;
 
 impl Plugin for VideoPlugin {
     fn build(&self, app: &mut App) {
-        app.add_audio_source::<VideoAudio>().add_systems(
+        app.add_audio_source::<StreamAudio>().add_systems(
             Update,
-            (update_players, sync_video_controls)
+            (update_players, sync_media_controls)
                 .chain()
                 .after(SyncVisibleImages),
         );
@@ -43,7 +45,7 @@ impl Plugin for VideoPlugin {
 }
 
 #[derive(Message)]
-pub(super) enum VideoAction {
+pub(super) enum MediaAction {
     Toggle(Uuid),
     Seek(Uuid, f32),
     Volume(Uuid, f32),
@@ -51,7 +53,7 @@ pub(super) enum VideoAction {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
-pub(super) struct VideoPlayback {
+pub(super) struct MediaPlayback {
     #[serde(rename = "position_seconds")]
     pub position: f64,
     pub volume: f32,
@@ -60,7 +62,7 @@ pub(super) struct VideoPlayback {
     pub looping: bool,
 }
 
-impl Default for VideoPlayback {
+impl Default for MediaPlayback {
     fn default() -> Self {
         Self {
             position: 0.0,
@@ -70,7 +72,7 @@ impl Default for VideoPlayback {
     }
 }
 
-impl VideoPlayback {
+impl MediaPlayback {
     pub(super) fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -93,8 +95,8 @@ impl VideoPlayback {
 }
 
 #[derive(Component)]
-pub(super) struct VideoPlayer {
-    clip: Arc<VideoClip>,
+pub(super) struct MediaPlayer {
+    clip: Arc<MediaClip>,
     position: f64,
     volume: f32,
     looping: bool,
@@ -104,14 +106,33 @@ pub(super) struct VideoPlayer {
 }
 
 struct Session {
-    decoder: FrameDecoder,
+    decoder: Option<FrameDecoder>,
     playing: bool,
-    audio: Option<(MediaProcess, Option<VideoAudio>)>,
+    audio: Option<AudioTrack>,
     speaker: Option<Entity>,
 }
 
-impl VideoPlayer {
-    pub(super) fn new(clip: Arc<VideoClip>) -> Self {
+impl Session {
+    fn start_speaker(
+        &mut self,
+        parent: Entity,
+        commands: &mut Commands,
+        assets: &mut Assets<StreamAudio>,
+    ) {
+        if let Some(track) = &mut self.audio
+            && let Some(source) = track.source.take()
+        {
+            self.speaker = Some(
+                commands
+                    .spawn((AudioPlayer(assets.add(source)), ChildOf(parent)))
+                    .id(),
+            );
+        }
+    }
+}
+
+impl MediaPlayer {
+    pub(super) fn new(clip: Arc<MediaClip>) -> Self {
         Self {
             clip,
             position: 0.0,
@@ -123,8 +144,8 @@ impl VideoPlayer {
         }
     }
 
-    pub(super) fn playback(&self) -> VideoPlayback {
-        VideoPlayback {
+    pub(super) fn playback(&self) -> MediaPlayback {
+        MediaPlayback {
             position: self.position,
             volume: self.volume,
             looping: self.looping,
@@ -150,49 +171,59 @@ impl VideoPlayer {
         proxy: Option<&EventLoopProxyWrapper>,
     ) {
         self.stop(commands);
-        match FrameDecoder::start(
-            &self.clip,
-            self.position,
-            playing,
-            self.looping,
-            window_waker(proxy),
-        ) {
-            Ok(decoder) => {
-                let audio = (playing && self.clip.has_audio && !self.looping)
-                    .then(|| {
-                        VideoAudio::start(&self.clip, self.position)
-                            .inspect_err(|error| warn!("Could not start video audio: {error}"))
-                            .ok()
-                            .map(|(process, source)| (process, Some(source)))
-                    })
-                    .flatten();
-                self.session = Some(Session {
-                    decoder,
-                    playing,
-                    audio,
-                    speaker: None,
-                });
+        let decoder = if self.clip.audio_only() {
+            // A paused sound already has its waveform. Seeking needs no decoder.
+            if !playing {
+                return;
             }
-            Err(error) => warn!("Could not start video playback: {error}"),
+            None
+        } else {
+            match FrameDecoder::start(
+                &self.clip,
+                self.position,
+                playing,
+                self.looping,
+                window_waker(proxy),
+            ) {
+                Ok(decoder) => Some(decoder),
+                Err(error) => {
+                    warn!("Could not start video playback: {error}");
+                    return;
+                }
+            }
+        };
+        let audio = if playing && self.clip.has_audio && !self.looping {
+            AudioTrack::start(&self.clip, self.position)
+                .inspect_err(|error| warn!("Could not start audio: {error}"))
+                .ok()
+        } else {
+            None
+        };
+        if decoder.is_some() || audio.is_some() {
+            self.session = Some(Session {
+                decoder,
+                playing,
+                audio,
+                speaker: None,
+            });
         }
     }
 }
 
 fn update_players(
     mut commands: Commands,
-    mut actions: MessageReader<VideoAction>,
-    proxy: Option<Res<EventLoopProxyWrapper>>,
+    mut actions: MessageReader<MediaAction>,
+    (proxy, mut redraw): (
+        Option<Res<EventLoopProxyWrapper>>,
+        MessageWriter<RequestRedraw>,
+    ),
     mut board: ResMut<BoardImages>,
     mut textures: ResMut<Assets<Image>>,
-    (mut audio_assets, mut speakers, global): (
-        ResMut<Assets<VideoAudio>>,
-        Query<(&mut PlaybackSettings, Option<&mut AudioSink>)>,
-        Option<Res<GlobalVolume>>,
-    ),
-    mut videos: Query<(Entity, &BoardImage, &mut Sprite, &mut VideoPlayer)>,
+    mut output: AudioOutput,
+    mut players: Query<(Entity, &BoardImage, &mut Sprite, &mut MediaPlayer)>,
 ) {
     let actions: Vec<_> = actions.read().collect();
-    for (entity, object, mut sprite, mut player) in &mut videos {
+    for (entity, object, mut sprite, mut player) in &mut players {
         let mut checkpoint = false;
         if player.is_added()
             && let Some(item) = board.get(object.id)
@@ -210,7 +241,8 @@ fn update_players(
         let update = player
             .session
             .as_ref()
-            .map(|session| session.decoder.take_update());
+            .and_then(|session| session.decoder.as_ref())
+            .map(FrameDecoder::take_update);
         if let Some(update) = update {
             let has_frame = update.frame.is_some();
             if let Some(frame) = update.frame {
@@ -221,7 +253,8 @@ fn update_players(
                 {
                     image.data = Some(frame.pixels);
                 } else {
-                    let texture = textures.add(player.clip.image(frame.pixels));
+                    let texture =
+                        textures.add(player.clip.video.as_ref().unwrap().image(frame.pixels));
                     sprite.image = texture.clone();
                     player.texture = Some(texture);
                 }
@@ -229,14 +262,8 @@ fn update_players(
             if has_frame
                 && update.completion.is_none()
                 && let Some(session) = player.session.as_mut()
-                && let Some((_, source)) = &mut session.audio
-                && let Some(source) = source.take()
             {
-                session.speaker = Some(
-                    commands
-                        .spawn((AudioPlayer(audio_assets.add(source)), ChildOf(entity)))
-                        .id(),
-                );
+                session.start_speaker(entity, &mut commands, &mut output.assets);
             }
             if let Some(completion) = update.completion {
                 match completion {
@@ -256,12 +283,31 @@ fn update_players(
             }
         }
 
+        if player.clip.audio_only()
+            && let Some(session) = &player.session
+            && let Some(audio) = &session.audio
+        {
+            if session
+                .speaker
+                .is_some_and(|speaker| output.unavailable(speaker))
+            {
+                warn!("No audio output available for {}", object.asset);
+                player.stop(&mut commands);
+            } else if let Some(position) = audio.position() {
+                player.position = position.min(player.clip.duration);
+            } else {
+                player.position = player.clip.duration;
+                player.stop(&mut commands);
+                checkpoint = true;
+            }
+        }
+
         // A looping video has no controls to act on.
         let looping = player.looping;
         for action in actions.iter().filter(|_| !looping) {
             let playing = player.is_playing();
             match **action {
-                VideoAction::Toggle(id) if id == object.id => {
+                MediaAction::Toggle(id) if id == object.id => {
                     if playing {
                         player.stop(&mut commands);
                         checkpoint = true;
@@ -273,13 +319,13 @@ fn update_players(
                         player.start(true, &mut commands, proxy.as_deref());
                     }
                 }
-                VideoAction::Seek(id, fraction) if id == object.id => {
+                MediaAction::Seek(id, fraction) if id == object.id => {
                     player.position = f64::from(fraction) * player.clip.duration;
                     let continue_playing = playing && fraction < 1.0;
                     player.start(continue_playing, &mut commands, proxy.as_deref());
                     checkpoint = true;
                 }
-                VideoAction::Volume(id, level) if id == object.id && player.volume != level => {
+                MediaAction::Volume(id, level) if id == object.id && player.volume != level => {
                     player.volume = level;
                     checkpoint = true;
                 }
@@ -287,44 +333,38 @@ fn update_players(
             }
         }
 
+        if player.clip.audio_only() && player.is_playing() {
+            if let Some(session) = &mut player.session
+                && session.speaker.is_none()
+            {
+                session.start_speaker(entity, &mut commands, &mut output.assets);
+            }
+            // There are no video frames to wake a reactive window.
+            redraw.write(RequestRedraw);
+        }
         if player.is_changed() {
-            board.bypass_change_detection().update_video_playback(
+            board.bypass_change_detection().update_playback(
                 object.id,
                 player.playback(),
                 checkpoint,
             );
             if let Some(speaker) = player.session.as_ref().and_then(|session| session.speaker) {
-                let volume = Volume::Linear(player.volume);
-                if let Ok((mut settings, sink)) = speakers.get_mut(speaker) {
-                    if settings.volume != volume {
-                        settings.volume = volume;
-                        if let Some(mut sink) = sink {
-                            sink.set_volume(
-                                volume
-                                    * global
-                                        .as_deref()
-                                        .map_or(Volume::default(), |global| global.volume),
-                            );
-                        }
-                    }
-                } else if player.volume != 1.0 {
-                    commands
-                        .entity(speaker)
-                        .insert(PlaybackSettings::ONCE.with_volume(volume));
-                }
+                output.set_volume(speaker, player.volume, &mut commands);
             }
         }
     }
 }
 
 #[cfg(test)]
-pub(super) fn add_headless_video_players(app: &mut App) {
-    app.init_resource::<Assets<VideoAudio>>().add_systems(
-        Update,
-        (update_players, sync_video_controls)
-            .chain()
-            .after(SyncVisibleImages),
-    );
+pub(super) fn add_headless_players(app: &mut App) {
+    app.init_resource::<Assets<StreamAudio>>()
+        .add_message::<RequestRedraw>()
+        .add_systems(
+            Update,
+            (update_players, sync_media_controls)
+                .chain()
+                .after(SyncVisibleImages),
+        );
 }
 
 #[cfg(test)]
@@ -335,7 +375,7 @@ mod tests {
     };
 
     use bevy::{
-        audio::Decodable,
+        audio::{Decodable, Volume},
         input::{
             ButtonState,
             keyboard::{Key, KeyboardInput},
@@ -379,24 +419,38 @@ mod tests {
     }
 
     fn press_space(app: &mut App, window: Entity, repeat: bool) {
-        app.world_mut()
-            .write_message(WindowEvent::KeyboardInput(KeyboardInput {
-                key_code: KeyCode::Space,
-                logical_key: Key::Space,
-                state: ButtonState::Pressed,
-                text: None,
-                repeat,
-                window,
-            }));
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            app.world_mut()
+                .write_message(WindowEvent::KeyboardInput(KeyboardInput {
+                    key_code: KeyCode::Space,
+                    logical_key: Key::Space,
+                    state,
+                    text: None,
+                    repeat: repeat && state.is_pressed(),
+                    window,
+                }));
+        }
         app.update();
     }
 
-    fn player(app: &mut App) -> &VideoPlayer {
+    fn player(app: &mut App) -> &MediaPlayer {
         let world = app.world_mut();
-        world.query::<&VideoPlayer>().single(world).unwrap()
+        world.query::<&MediaPlayer>().single(world).unwrap()
     }
 
-    fn wait_for(app: &mut App, condition: impl Fn(&VideoPlayer) -> bool) {
+    fn audio_samples(app: &App, speaker: Entity) -> audio::PcmStream {
+        let audio = app
+            .world()
+            .get::<AudioPlayer<StreamAudio>>(speaker)
+            .unwrap();
+        app.world()
+            .resource::<Assets<StreamAudio>>()
+            .get(&audio.0)
+            .unwrap()
+            .decoder()
+    }
+
+    fn wait_for(app: &mut App, condition: impl Fn(&MediaPlayer) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(4);
         while !condition(player(app)) {
             assert!(
@@ -408,24 +462,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn video_button_and_space_toggle_playback_while_clicking_the_frame_selects_it() {
-        let path = std::env::temp_dir().join(format!("board-test-{}.mp4", Uuid::new_v4()));
-        if !write_test_video(&path) {
-            return;
-        }
-        let video = PreparedImage::video(&path, "mp4", 1024)
-            .unwrap()
-            .into_asset();
-        fs::remove_file(path).unwrap();
-
+    fn app_with_clip(clip: PreparedImage, size: Vec2) -> (App, Entity, Entity, Uuid) {
         let mut app = App::new();
         app.init_resource::<Assets<Image>>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<ColorMaterial>>()
             .add_message::<WindowEvent>()
             .add_plugins((BoardImagesPlugin, ImageEditingPlugin));
-        add_headless_video_players(&mut app);
+        add_headless_players(&mut app);
         let window = app
             .world_mut()
             .spawn((
@@ -450,16 +494,96 @@ mod tests {
             .resource_mut::<BoardImages>()
             .insert(ImageSnapshot {
                 id,
-                content: super::super::board_images::ImageContent::Media(video),
+                content: super::super::board_images::ImageContent::Media(clip.into_asset()),
                 playback: Default::default(),
                 orbit: Default::default(),
                 code_hidden: false,
                 geometry: ImageGeometry {
                     translation: Vec3::ZERO,
-                    size: Vec2::new(96.0, 54.0),
+                    size,
                 },
             });
         app.update();
+        (app, window, camera, id)
+    }
+
+    #[test]
+    fn audio_plays_from_seek_position_pauses_and_restarts_after_eof() {
+        let path = std::env::temp_dir().join(format!("board-audio-{}.wav", Uuid::new_v4()));
+        if !write_test_audio(&path) {
+            return;
+        }
+        let clip = PreparedImage::clip(&path, "wav", 1024).unwrap();
+        fs::remove_file(path).unwrap();
+        let (mut app, window, _, id) = app_with_clip(clip, Vec2::new(384.0, 88.0));
+        assert!(player(&mut app).clip.audio_only());
+        assert!(!player(&mut app).is_playing());
+        click(&mut app, window, Vec2::new(400.0, 300.0));
+        click(&mut app, window, Vec2::new(400.0, 360.0));
+        assert_eq!(player(&mut app).position, 1.0);
+        assert!(player(&mut app).session.is_none());
+        app.world_mut().write_message(MediaAction::Volume(id, 0.25));
+        press_space(&mut app, window, false);
+        let speaker = player(&mut app).session.as_ref().unwrap().speaker.unwrap();
+        assert_eq!(
+            app.world().get::<PlaybackSettings>(speaker).unwrap().volume,
+            Volume::Linear(0.25)
+        );
+
+        // Drain the same decoder Bevy would use, without opening an audio device.
+        let mut samples = audio_samples(&app, speaker);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while player(&mut app).position == 1.0 {
+            assert!(Instant::now() < deadline);
+            assert_eq!(samples.by_ref().take(4096).count(), 4096);
+            thread::sleep(Duration::from_millis(1));
+            app.update();
+        }
+        assert!((1.0..1.1).contains(&player(&mut app).position));
+        press_space(&mut app, window, false);
+        assert!(!player(&mut app).is_playing());
+        assert!(app.world().get_entity(speaker).is_err());
+        drop(samples);
+
+        let play_button = Vec2::new(220.0, 360.0);
+        click(&mut app, window, play_button);
+        assert!(player(&mut app).is_playing());
+        app.world_mut().write_message(MediaAction::Seek(id, 0.75));
+        app.update();
+        assert_eq!(player(&mut app).position, 1.5);
+        let speaker = player(&mut app).session.as_ref().unwrap().speaker.unwrap();
+        let mut samples = audio_samples(&app, speaker);
+        while samples.by_ref().take(4096).count() == 4096 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        app.update();
+        assert!(!player(&mut app).is_playing());
+        assert_eq!(player(&mut app).position, 2.0);
+        assert_eq!(
+            app.world()
+                .resource::<BoardImages>()
+                .get(id)
+                .unwrap()
+                .playback
+                .position,
+            2.0
+        );
+        click(&mut app, window, play_button);
+        assert_eq!(player(&mut app).position, 0.0);
+        assert!(player(&mut app).is_playing());
+    }
+
+    #[test]
+    fn video_button_and_space_toggle_playback_while_clicking_the_frame_selects_it() {
+        let path = std::env::temp_dir().join(format!("board-test-{}.mp4", Uuid::new_v4()));
+        if !write_test_video(&path) {
+            return;
+        }
+        let video = PreparedImage::clip(&path, "mp4", 1024).unwrap();
+        fs::remove_file(path).unwrap();
+
+        let (mut app, window, camera, id) = app_with_clip(video, Vec2::new(96.0, 54.0));
         assert!(player(&mut app).session.is_none());
 
         let center = Vec2::new(400.0, 300.0);
@@ -531,13 +655,7 @@ mod tests {
             app.world().get::<PlaybackSettings>(speaker).unwrap().volume,
             Volume::Linear(0.5)
         );
-        let audio = app.world().get::<AudioPlayer<VideoAudio>>(speaker).unwrap();
-        let mut samples = app
-            .world()
-            .resource::<Assets<VideoAudio>>()
-            .get(&audio.0)
-            .unwrap()
-            .decoder();
+        let mut samples = audio_samples(&app, speaker);
         let deadline = Instant::now() + Duration::from_secs(2);
         while !samples
             .by_ref()
@@ -645,7 +763,7 @@ mod tests {
             .x = 900.0;
         app.update();
         let world = app.world_mut();
-        assert!(world.query::<&VideoPlayer>().single(world).is_err());
+        assert!(world.query::<&MediaPlayer>().single(world).is_err());
         world.get_mut::<Transform>(camera).unwrap().translation.x = 0.0;
         app.update();
         wait_for(&mut app, |player| player.session.is_none());

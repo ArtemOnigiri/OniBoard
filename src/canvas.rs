@@ -9,6 +9,7 @@ mod image_debug;
 mod image_editing;
 mod images;
 mod model;
+mod navigation;
 mod persistence;
 mod quad_tree;
 mod rectangle_outline;
@@ -137,6 +138,24 @@ struct GestureTarget {
     until: Option<Instant>,
 }
 
+#[derive(Default)]
+struct MousePan {
+    pointer: Option<Vec2>,
+    buttons: ButtonInput<MouseButton>,
+    model: Option<Uuid>,
+}
+
+impl MousePan {
+    fn active(&self) -> bool {
+        self.buttons.get_pressed().next().is_some()
+    }
+}
+
+enum CanvasMotion {
+    Pan(Vec2),
+    Zoom(f32),
+}
+
 fn navigate_canvas(
     window: Single<(Entity, &Window), With<PrimaryWindow>>,
     camera: Single<(&mut Transform, &mut Projection), With<CanvasCamera>>,
@@ -148,13 +167,18 @@ fn navigate_canvas(
     mut editors: Query<(&ShaderEditor, &mut EditableText)>,
     brush: Option<Res<Brush>>,
     mut gesture: Local<GestureTarget>,
+    mut pan: Local<MousePan>,
     menu: Option<Res<settings_menu::SettingsMenu>>,
     search: Option<Res<voice_search::VoiceSearch>>,
     mut flight: Option<ResMut<voice_search::CameraFlight>>,
+    mut keys: Local<navigation::Keys>,
+    text_inputs: Query<(), navigation::Editors>,
 ) {
     if menu.is_some_and(|menu| menu.blocks_board_input()) {
         events.clear();
         *gesture = GestureTarget::default();
+        *pan = MousePan::default();
+        *keys = navigation::Keys::default();
         if let Some(flight) = &mut flight {
             flight.cancel();
         }
@@ -171,53 +195,140 @@ fn navigate_canvas(
     let mut scale = projection.scale;
     let mut center = transform.translation.truncate();
 
-    // AppKit scroll deltas move the content in screen coordinates. The camera moves against
-    // that displacement, and the window's Y axis points down while the world's points up.
-    let cursor_offset = cursor_offset(window);
+    let selected_model =
+        |point| model_viewport_at(&board, point).filter(|&id| selection.contains(id));
+    let over_search = |position| {
+        search
+            .as_ref()
+            .is_some_and(|panel| panel.covers(position, window.width()))
+    };
+    let mut cursor = window.cursor_position();
     let brush_takes_wheel = brush.is_some_and(|brush| brush.takes_wheel());
-    let over_search = search.is_some_and(|search| search.covers_cursor(window));
+    let typing = navigation::ENABLED
+        && focus
+            .as_deref()
+            .and_then(InputFocus::get)
+            .is_some_and(|entity| text_inputs.contains(entity));
 
     for event in events.read() {
-        if !over_search
-            && let WindowEvent::MouseButtonInput(input) = event
-            && input.window == window_entity
-            && input.button == MouseButton::Left
-            && input.state.is_pressed()
-            && let Some(flight) = &mut flight
-        {
-            flight.cancel();
-        }
-        if brush_takes_wheel && matches!(event, WindowEvent::MouseWheel(_)) {
-            continue;
-        }
-        let is_gesture = match event {
-            WindowEvent::MouseWheel(scroll) => scroll.window == window_entity,
-            WindowEvent::PinchGesture(_) => window.focused,
-            _ => false,
+        let motion = match event {
+            WindowEvent::CursorMoved(event) if event.window == window_entity => {
+                cursor = Some(event.position);
+                let previous = pan.pointer.replace(event.position);
+                if !pan.active() {
+                    continue;
+                }
+                // Cursor positions are already in logical points, even on HiDPI displays.
+                let Some(delta) = event.delta.or_else(|| previous.map(|p| event.position - p))
+                else {
+                    continue;
+                };
+                CanvasMotion::Pan(delta)
+            }
+            WindowEvent::CursorLeft(event) if event.window == window_entity => {
+                cursor = None;
+                *pan = MousePan::default();
+                continue;
+            }
+            WindowEvent::WindowFocused(event)
+                if event.window == window_entity && !event.focused =>
+            {
+                *pan = MousePan::default();
+                *keys = navigation::Keys::default();
+                continue;
+            }
+            WindowEvent::KeyboardInput(input)
+                if navigation::ENABLED && input.window == window_entity && window.focused =>
+            {
+                keys.update(input, typing);
+                if !typing && let Some(new_scale) = keys.zoom(input, scale) {
+                    // Keyboard zoom keeps the center fixed regardless of cursor location.
+                    scale = new_scale;
+                    *gesture = GestureTarget::default();
+                    if let Some(flight) = &mut flight {
+                        flight.cancel();
+                    }
+                }
+                continue;
+            }
+            WindowEvent::MouseButtonInput(input) if input.window == window_entity => {
+                if !input.state.is_pressed() {
+                    pan.buttons.reset(input.button);
+                    continue;
+                }
+                let pointer = pan.pointer.or(cursor);
+                if !window.focused || pointer.is_some_and(over_search) {
+                    continue;
+                }
+                if matches!(input.button, MouseButton::Middle | MouseButton::Right) {
+                    // Capture the target on press so crossing another item never steals the drag.
+                    if !pan.active() {
+                        pan.pointer = pointer;
+                        pan.model = pointer.filter(|_| !keys.space()).and_then(|position| {
+                            selected_model(center + screen_offset(position, window.size()) * scale)
+                        });
+                        *gesture = GestureTarget::default();
+                    }
+                    pan.buttons.press(input.button);
+                } else if input.button != MouseButton::Left {
+                    continue;
+                }
+                if let Some(flight) = &mut flight {
+                    flight.cancel();
+                }
+                continue;
+            }
+            WindowEvent::MouseWheel(scroll)
+                if scroll.window == window_entity && !brush_takes_wheel =>
+            {
+                if navigation::ENABLED {
+                    keys.wheel(scroll, window.scale_factor())
+                } else {
+                    match scroll.unit {
+                        MouseScrollUnit::Pixel => {
+                            CanvasMotion::Pan(Vec2::new(scroll.x, scroll.y) / window.scale_factor())
+                        }
+                        MouseScrollUnit::Line => CanvasMotion::Zoom((scroll.y * 0.12).exp()),
+                    }
+                }
+            }
+            WindowEvent::PinchGesture(PinchGesture(delta)) if window.focused => {
+                CanvasMotion::Zoom(1.0 + delta)
+            }
+            _ => continue,
         };
-        if is_gesture {
-            if over_search {
+
+        let cursor_offset = cursor.map_or(Vec2::ZERO, |position| {
+            screen_offset(position, window.size())
+        });
+        if !pan.active() {
+            if cursor.is_some_and(over_search) {
                 *gesture = GestureTarget::default();
                 continue;
             }
             if let Some(flight) = &mut flight {
                 flight.cancel();
             }
+        }
+        let model = if pan.active() {
+            pan.model
+        } else if keys.space() {
+            // Space explicitly targets the board, even over a selected model.
+            *gesture = GestureTarget::default();
+            None
+        } else {
             // Gestures over the viewport of a selected model move its camera instead of the
             // board, so that navigating the board does not catch models passing under the cursor.
             let now = Instant::now();
             if gesture.until.is_none_or(|until| until < now) {
                 let point = center + cursor_offset * scale;
-                gesture.model = window
-                    .cursor_position()
-                    .and_then(|_| model_viewport_at(&board, point))
-                    .filter(|&id| selection.contains(id));
+                gesture.model = cursor.and_then(|_| selected_model(point));
                 gesture.editor = focus
                     .as_deref()
                     .and_then(InputFocus::get)
                     .filter(|&entity| {
                         matches!(event, WindowEvent::MouseWheel(_))
-                            && window.cursor_position().is_some()
+                            && cursor.is_some()
                             && editors.get(entity).is_ok_and(|(editor, _)| {
                                 panel_at(&board, point) == Some((editor.0, ShaderPanel::Editor))
                             })
@@ -238,43 +349,26 @@ fn navigate_canvas(
                 )));
                 continue;
             }
-            if let Some(id) = gesture.model {
-                model_action.write(match event {
-                    WindowEvent::MouseWheel(scroll) => match scroll.unit {
-                        MouseScrollUnit::Pixel => ModelAction::Pan(
-                            id,
-                            Vec2::new(scroll.x, scroll.y) / window.scale_factor(),
-                        ),
-                        MouseScrollUnit::Line => ModelAction::Zoom(id, (scroll.y * 0.12).exp()),
-                    },
-                    WindowEvent::PinchGesture(PinchGesture(delta)) => {
-                        ModelAction::Zoom(id, 1.0 + delta)
-                    }
-                    _ => unreachable!(),
-                });
-                continue;
-            }
-        }
-
-        let magnification = match event {
-            WindowEvent::MouseWheel(scroll) if scroll.window == window_entity => {
-                match scroll.unit {
-                    MouseScrollUnit::Pixel => {
-                        let displacement = Vec2::new(scroll.x, scroll.y) / window.scale_factor();
-                        center -= displacement * SCREEN_TO_WORLD * scale;
-                        continue;
-                    }
-                    MouseScrollUnit::Line => (scroll.y * 0.12).exp(),
-                }
-            }
-            WindowEvent::PinchGesture(PinchGesture(delta)) if window.focused => 1.0 + delta,
-            _ => continue,
+            gesture.model
         };
 
-        let new_scale = (scale / magnification.max(0.01)).clamp(MIN_SCALE, MAX_SCALE);
-        // Keep the world point under the cursor fixed while changing the scale.
-        center += cursor_offset * (scale - new_scale);
-        scale = new_scale;
+        match (model, motion) {
+            (Some(id), CanvasMotion::Pan(delta)) => {
+                model_action.write(ModelAction::Pan(id, delta));
+            }
+            (Some(id), CanvasMotion::Zoom(factor)) => {
+                model_action.write(ModelAction::Zoom(id, factor));
+            }
+            (None, CanvasMotion::Pan(delta)) => {
+                center -= delta * SCREEN_TO_WORLD * scale;
+            }
+            (None, CanvasMotion::Zoom(factor)) => {
+                let new_scale = (scale / factor.max(0.01)).clamp(MIN_SCALE, MAX_SCALE);
+                // Keep the world point under the cursor fixed while changing the scale.
+                center += cursor_offset * (scale - new_scale);
+                scale = new_scale;
+            }
+        }
     }
 
     if scale != projection.scale {
@@ -337,8 +431,13 @@ fn fit_grid_to_window(
 mod tests {
     use super::*;
     use bevy::{
-        input::{mouse::MouseWheel, touch::TouchPhase},
-        window::WindowResolution,
+        input::{
+            ButtonState,
+            keyboard::{Key, KeyboardInput, NativeKey},
+            mouse::{MouseButtonInput, MouseWheel},
+            touch::TouchPhase,
+        },
+        window::{CursorMoved, WindowFocused, WindowResolution},
     };
 
     fn navigation_app(window: Window) -> (App, Entity, Entity) {
@@ -358,6 +457,204 @@ mod tests {
             ))
             .id();
         (app, window, camera)
+    }
+
+    fn pointer(window: Entity, x: f32, y: f32) -> WindowEvent {
+        WindowEvent::CursorMoved(CursorMoved {
+            window,
+            position: Vec2::new(x, y),
+            delta: None,
+        })
+    }
+
+    fn button(window: Entity, button: MouseButton, state: ButtonState) -> WindowEvent {
+        WindowEvent::MouseButtonInput(MouseButtonInput {
+            window,
+            button,
+            state,
+        })
+    }
+
+    fn key(window: Entity, key_code: KeyCode, state: ButtonState) -> WindowEvent {
+        WindowEvent::KeyboardInput(KeyboardInput {
+            key_code,
+            logical_key: Key::Unidentified(NativeKey::Unidentified),
+            state,
+            text: None,
+            repeat: false,
+            window,
+        })
+    }
+
+    fn camera_view(app: &App, camera: Entity) -> (Vec2, f32) {
+        let world = app.world();
+        let center = world
+            .get::<Transform>(camera)
+            .unwrap()
+            .translation
+            .truncate();
+        let Projection::Orthographic(projection) = world.get::<Projection>(camera).unwrap() else {
+            panic!("expected an orthographic camera");
+        };
+        (center, projection.scale)
+    }
+
+    #[test]
+    fn wheel_modifiers_follow_event_order_and_respect_platform_and_dpi() {
+        use ButtonState::{Pressed, Released};
+        let (mut app, window, camera) = navigation_app(Window {
+            focused: true,
+            resolution: WindowResolution::new(1600, 1200).with_scale_factor_override(2.0),
+            ..default()
+        });
+        let wheel = |unit, x, y| {
+            WindowEvent::MouseWheel(MouseWheel {
+                window,
+                unit,
+                x,
+                y,
+                phase: TouchPhase::Moved,
+            })
+        };
+        let world = app.world_mut();
+        world.write_message(wheel(MouseScrollUnit::Line, 1.0, 0.0));
+        world.write_message(key(window, KeyCode::ShiftRight, Pressed));
+        world.write_message(wheel(MouseScrollUnit::Line, 0.0, 2.0));
+        world.write_message(key(window, KeyCode::ShiftRight, Released));
+        app.update();
+        let (center, scale) = camera_view(&app, camera);
+        if navigation::ENABLED {
+            assert_eq!((center, scale), (Vec2::new(-120.0, 0.0), 1.0));
+        } else {
+            assert_eq!(center, Vec2::ZERO);
+            assert!((scale - (-0.24_f32).exp()).abs() < 1e-6);
+        }
+        let world = app.world_mut();
+        world.write_message(key(window, KeyCode::ControlLeft, Pressed));
+        world.write_message(wheel(MouseScrollUnit::Pixel, 0.0, 80.0));
+        world.write_message(key(window, KeyCode::ControlLeft, Released));
+        app.update();
+        let (after, zoom) = camera_view(&app, camera);
+        if navigation::ENABLED {
+            assert_eq!(after, center);
+            assert!((zoom - (-0.12_f32).exp()).abs() < 1e-6);
+        } else {
+            assert_eq!((after, zoom), (Vec2::Y * 40.0 * scale, scale));
+        }
+    }
+
+    #[test]
+    fn keyboard_zoom_skips_focused_editors_and_resets_on_focus_loss() {
+        use ButtonState::Pressed;
+        let (mut app, window, camera) = navigation_app(Window {
+            focused: true,
+            ..default()
+        });
+        let editor = app.world_mut().spawn(text::TextEditor).id();
+        app.insert_resource(InputFocus::from_entity(editor));
+        app.world_mut()
+            .write_message(key(window, KeyCode::ControlRight, Pressed));
+        app.world_mut()
+            .write_message(key(window, KeyCode::Equal, Pressed));
+        app.update();
+        assert_eq!(camera_view(&app, camera).1, 1.0);
+        app.world_mut().resource_mut::<InputFocus>().clear();
+        app.world_mut()
+            .write_message(key(window, KeyCode::NumpadAdd, Pressed));
+        app.update();
+        let zoom = camera_view(&app, camera).1;
+        assert_eq!(zoom < 1.0, navigation::ENABLED);
+        app.world_mut()
+            .write_message(key(window, KeyCode::Digit0, Pressed));
+        app.update();
+        assert_eq!(camera_view(&app, camera).1, 1.0);
+        app.world_mut()
+            .write_message(WindowEvent::WindowFocused(WindowFocused {
+                window,
+                focused: false,
+            }));
+        app.world_mut()
+            .write_message(key(window, KeyCode::Minus, Pressed));
+        app.update();
+        assert_eq!(camera_view(&app, camera).1, 1.0);
+    }
+
+    #[test]
+    fn middle_and_right_drag_pan_in_logical_points_at_the_current_zoom() {
+        for key in [MouseButton::Middle, MouseButton::Right] {
+            let (mut app, window, camera) = navigation_app(Window {
+                focused: true,
+                resolution: WindowResolution::new(1600, 1200).with_scale_factor_override(2.0),
+                ..default()
+            });
+            let world = app.world_mut();
+            world.write_message(pointer(window, 400.0, 300.0));
+            world.write_message(WindowEvent::PinchGesture(PinchGesture(1.0)));
+            world.write_message(button(window, key, ButtonState::Pressed));
+            world.write_message(pointer(window, 420.0, 290.0));
+            app.update();
+            let world = app.world_mut();
+            world.write_message(pointer(window, 440.0, 270.0));
+            world.write_message(button(window, key, ButtonState::Released));
+            world.write_message(pointer(window, 600.0, 500.0));
+            app.update();
+            let transform = app.world().get::<Transform>(camera).unwrap();
+            assert_eq!(transform.translation, Vec3::new(-20.0, -15.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn losing_focus_stops_panning_even_without_a_release() {
+        let (mut app, window, camera) = navigation_app(Window {
+            focused: true,
+            ..default()
+        });
+        let world = app.world_mut();
+        world.write_message(pointer(window, 100.0, 100.0));
+        world.write_message(button(window, MouseButton::Right, ButtonState::Pressed));
+        world.write_message(pointer(window, 90.0, 110.0));
+        world.write_message(WindowEvent::WindowFocused(WindowFocused {
+            window,
+            focused: false,
+        }));
+        world.write_message(pointer(window, 300.0, 350.0));
+        app.update();
+        let transform = app.world().get::<Transform>(camera).unwrap();
+        assert_eq!(transform.translation, Vec3::new(10.0, 10.0, 0.0));
+    }
+
+    #[test]
+    fn wheel_zooms_in_and_out_around_the_cursor() {
+        let (mut app, window, camera) = navigation_app(Window {
+            resolution: WindowResolution::new(800, 600),
+            ..default()
+        });
+        for y in [1.0, -1.0] {
+            app.world_mut().write_message(pointer(window, 600.0, 200.0));
+            app.world_mut()
+                .write_message(WindowEvent::MouseWheel(MouseWheel {
+                    window,
+                    unit: MouseScrollUnit::Line,
+                    x: 0.0,
+                    y,
+                    phase: TouchPhase::Moved,
+                }));
+            app.update();
+            let Some(Projection::Orthographic(projection)) = app.world().get::<Projection>(camera)
+            else {
+                panic!("expected an orthographic camera");
+            };
+            let expected = if y > 0.0 { (-0.12_f32).exp() } else { 1.0 };
+            assert!((projection.scale - expected).abs() < 1e-6);
+            let center = app
+                .world()
+                .get::<Transform>(camera)
+                .unwrap()
+                .translation
+                .truncate();
+            let offset = Vec2::new(200.0, 100.0);
+            assert!((center + offset * projection.scale).distance(offset) < 1e-4);
+        }
     }
 
     #[test]

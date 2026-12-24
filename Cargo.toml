@@ -7,6 +7,7 @@ edition = "2024"
 benchmark = []
 
 [dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["non-fips", "prebuilt-nasm"] }
 base64 = "0.22"
 bevy = { version = "0.20", default-features = false, features = ["2d", "3d_bevy_render", "bevy_audio", "bevy_ui_render", "bevy_ui_widgets", "clipboard_image", "jpeg", "webp"] }
 blake3 = "1"
@@ -31,8 +32,10 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSPasteboard", "NSResponder"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat", "block2"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSString"] }
-security-framework = "3"
-security-framework-sys = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 clipboard-win = "5"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }

@@ -952,12 +952,36 @@ mod tests {
         let panned = app.world().resource::<BoardImages>().get(id).unwrap().orbit;
         assert_ne!(panned.focus, [0.0; 3]);
 
+        // A right drag stays with the selected model even after leaving its viewport.
+        pointer(&mut app, window, 450.0, 300.0);
+        let right = |state| {
+            WindowEvent::MouseButtonInput(MouseButtonInput {
+                window,
+                button: MouseButton::Right,
+                state,
+            })
+        };
+        app.world_mut().write_message(right(ButtonState::Pressed));
+        pointer(&mut app, window, 680.0, 300.0);
+        app.update();
+        pointer(&mut app, window, 710.0, 300.0);
+        app.world_mut().write_message(right(ButtonState::Released));
+        app.update();
+        let world = app.world_mut();
+        let camera = world
+            .query_filtered::<&Transform, With<CanvasCamera>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(camera.translation, Vec3::ZERO);
+        let dragged = world.resource::<BoardImages>().get(id).unwrap().orbit;
+        assert_ne!(dragged.focus, panned.focus);
+
         // A gesture that starts outside the model zooms the board.
         thread::sleep(GESTURE_LATCH + Duration::from_millis(50));
         pinch(&mut app, window, Vec2::new(750.0, 50.0), 1.0);
         assert_eq!(canvas_scale(&mut app), 0.5);
         let board = app.world().resource::<BoardImages>();
-        assert_eq!(board.get(id).unwrap().orbit, panned);
+        assert_eq!(board.get(id).unwrap().orbit, dragged);
     }
 
     #[test]
