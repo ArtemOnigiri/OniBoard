@@ -1,8 +1,6 @@
-# Board
+## A board I made for my streams.
 
-A board I made to use on streams.
-
-**Download Board** · [Windows (x64)](https://github.com/ArtemOnigiri/OniBoard/releases/download/latest-build/board-windows-x86_64.zip) · [Linux (x64)](https://github.com/ArtemOnigiri/OniBoard/releases/download/latest-build/board-linux-x86_64.tar.gz)
+**Download:** [Windows (x64)](https://github.com/ArtemOnigiri/OniBoard/releases/download/latest-build/board-windows-x86_64.zip) · [Linux (x64)](https://github.com/ArtemOnigiri/OniBoard/releases/download/latest-build/board-linux-x86_64.tar.gz)
 
 ![Board screenshot](docs/img/Screenshot.png)
 
