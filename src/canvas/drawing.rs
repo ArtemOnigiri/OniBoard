@@ -16,6 +16,7 @@ use std::{
 use bevy::{
     input::{ButtonState, mouse::MouseScrollUnit},
     input_focus::InputFocus,
+    picking::hover::Hovered,
     prelude::*,
     window::{CursorIcon, CursorOptions, PrimaryWindow, SystemCursorIcon, WindowEvent},
 };
@@ -33,8 +34,7 @@ use super::{
     history::{ImageEdit, ImageHistory},
     images::IMAGE_CACHE_KEEP_ALIVE,
     navigate_canvas, screen_offset, setup_canvas,
-    shader::ShaderEditor,
-    text::{TextEditor, UpdateTextTool},
+    text::UpdateTextTool,
 };
 
 /// Brush sizes are line thicknesses in screen points: a stroke is as thick on screen as the
@@ -270,7 +270,7 @@ fn use_brush(
     mut layers: ResMut<ImageLayers>,
     mut history: ResMut<ImageHistory>,
     focus: Option<Res<InputFocus>>,
-    editors: Query<(), Or<(With<ShaderEditor>, With<TextEditor>)>>,
+    editors: Query<(), super::navigation::Editors>,
     menu: Option<Res<super::settings_menu::SettingsMenu>>,
     search: Option<Res<super::voice_search::VoiceSearch>>,
 ) {
@@ -439,6 +439,7 @@ fn show_brush(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut drawn: Local<Option<u64>>,
+    search_field: Query<&Hovered, With<super::voice_search::SearchField>>,
     menu: Option<Res<super::settings_menu::SettingsMenu>>,
     search: Option<Res<super::voice_search::VoiceSearch>>,
 ) {
@@ -466,12 +467,17 @@ fn show_brush(
     if cursor_options.visible != show_pointer {
         cursor_options.visible = show_pointer;
     }
-    if over_search
-        && cursor_icon.and_then(|icon| icon.as_system()) != Some(&SystemCursorIcon::Default)
-    {
-        commands
-            .entity(*window_entity)
-            .insert(CursorIcon::from(SystemCursorIcon::Default));
+    if over_search && !menu_open {
+        let icon = if search_field.iter().any(|hovered| hovered.get()) {
+            SystemCursorIcon::Text
+        } else {
+            SystemCursorIcon::Default
+        };
+        if cursor_icon.and_then(|icon| icon.as_system()) != Some(&icon) {
+            commands
+                .entity(*window_entity)
+                .insert(CursorIcon::from(icon));
+        }
     }
     if let Some(position) = on_panel {
         let icon = if swatch_at(window.size(), position).is_some() {

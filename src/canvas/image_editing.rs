@@ -28,7 +28,7 @@ use super::{
         ShaderEditor, ShaderHistoryStep, ShaderMouse, ShaderPanel, ShaderPlayback, add_shader,
         panel_at,
     },
-    text::{TextEditor, TextTool},
+    text::TextTool,
     video::{MediaAction, MediaControl, control_at},
     youtube,
 };
@@ -441,7 +441,7 @@ fn edit_images(
         Option<Res<Brush>>,
         Option<Res<super::settings_menu::SettingsMenu>>,
         Option<Res<super::voice_search::VoiceSearch>>,
-        (Option<Res<TextTool>>, Query<(), With<TextEditor>>),
+        (Option<Res<TextTool>>, Query<(), navigation::TextFields>),
     ),
     mut shader_playback: MessageWriter<ShaderPlayback>,
     animations: Res<ModelAnimations>,
@@ -493,7 +493,7 @@ fn edit_images(
     let focused_entity = focus.as_deref().and_then(InputFocus::get);
     let shader_editor = focused_entity.filter(|&entity| editors.contains(entity));
     let (text, text_editors) = text;
-    // A focused text block takes the keyboard, including the editing shortcuts.
+    // A focused text field takes the keyboard, including the editing shortcuts.
     let typing_text = focused_entity.is_some_and(|entity| text_editors.contains(entity));
     let typing = shader_editor.is_some() || typing_text;
     // The text block being edited and the colour panel for text take presses over them.
@@ -861,8 +861,8 @@ fn edit_images(
             cursor_at(&images, &selection, point, scale)
         }
     });
-    // The brush shows its own cursor.
-    if !drawing && cursor_icon != Some(icon) {
+    // The brush system also handles the cursor over the search panel.
+    if !drawing && !pointer.is_some_and(over_search) && cursor_icon != Some(icon) {
         commands
             .entity(window_entity)
             .insert(CursorIcon::from(icon));
@@ -897,15 +897,26 @@ fn edit_shortcut(
     if !modifiers.any_pressed(SHORTCUT_MODIFIERS) {
         return None;
     }
-    let step = match key {
-        KeyCode::KeyC => return Some(EditShortcut::Copy),
-        KeyCode::KeyV => return Some(EditShortcut::Paste),
+    match key {
+        KeyCode::KeyC => Some(EditShortcut::Copy),
+        KeyCode::KeyV => Some(EditShortcut::Paste),
+        _ => history_shortcut(key, modifiers).map(EditShortcut::History),
+    }
+}
+
+pub(super) fn history_shortcut(
+    key: KeyCode,
+    modifiers: &ButtonInput<KeyCode>,
+) -> Option<HistoryStep> {
+    if !modifiers.any_pressed(SHORTCUT_MODIFIERS) {
+        return None;
+    }
+    Some(match key {
         KeyCode::KeyZ if modifiers.any_pressed(SHIFT_KEYS) => HistoryStep::Redo,
         KeyCode::KeyZ => HistoryStep::Undo,
         KeyCode::KeyY if !cfg!(target_os = "macos") => HistoryStep::Redo,
         _ => return None,
-    };
-    Some(EditShortcut::History(step))
+    })
 }
 
 fn paste_selection(
@@ -1608,6 +1619,32 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn search_field_keeps_editing_shortcuts_off_the_board() {
+        let (mut app, window) = test_app(1.0);
+        let id = spawn_image(&mut app, 1.0);
+        app.world_mut()
+            .resource_mut::<ImageSelection>()
+            .select_only(id);
+        let field = app
+            .world_mut()
+            .spawn(crate::canvas::voice_search::SearchField)
+            .id();
+        app.insert_resource(InputFocus::from_entity(field));
+        app.insert_resource(BoardClipboard::<Vec<ImageSnapshot>>::in_memory());
+        queue_clipboard_key(&mut app, window, KeyCode::KeyV, true);
+        key(
+            &mut app,
+            window,
+            KeyCode::Delete,
+            Key::Delete,
+            ButtonState::Pressed,
+        );
+        app.update();
+        assert!(app.world().resource::<BoardImages>().get(id).is_some());
+        assert!(app.world().resource::<Messages<PasteImage>>().is_empty());
+    }
+
+    #[test]
     fn adds_and_moves_a_shader_and_leaves_delete_to_the_focused_editor() {
         let (mut app, window) = test_app(1.0);
         let g = Key::Character("g".into());
@@ -1716,7 +1753,7 @@ pub(super) mod tests {
 
         let editor = spawn_editor(&mut app, &original);
         edit(&mut app, editor, TextEdit::SelectAll);
-        let replacement = "void mainImage() { /* тест */ }";
+        let replacement = "void mainImage() { /* test ✓ */ }";
         edit(&mut app, editor, TextEdit::Insert(replacement.into()));
         assert_source(&app, editor, replacement);
 

@@ -4,6 +4,7 @@ use bevy::prelude::Image;
 use uuid::Uuid;
 
 use super::{BoardDirectory, Error, INDEX_FILE, ImageIndex, IndexApi, OpenAi};
+use crate::canvas::settings_menu::SearchLanguage;
 
 pub(in crate::canvas) const RESULT_COUNT: usize = 5;
 
@@ -13,27 +14,53 @@ pub(in crate::canvas) struct SearchHit {
     pub thumbnail: Option<Image>,
 }
 
+pub(in crate::canvas) enum SearchQuery {
+    Voice(Vec<u8>),
+    Text(String),
+}
+
 pub(in crate::canvas) enum SearchOutcome {
+    Transcript(String),
     NoSpeech,
     NoIndexedImages,
-    Found {
-        transcript: String,
-        hits: Vec<SearchHit>,
-    },
+    Found(Vec<SearchHit>),
 }
 
 pub(in crate::canvas) fn search_images(
     root: &Path,
     candidates: Vec<(Uuid, String)>,
-    wav: Vec<u8>,
+    query: SearchQuery,
+    language: SearchLanguage,
     cancelled: impl Fn() -> bool,
+    on_transcript: impl FnOnce(String),
 ) -> Result<SearchOutcome, &'static str> {
     const CANCELLED: &str = "Search cancelled.";
     if cancelled() {
         return Err(CANCELLED);
     }
+    let api = OpenAi::from_storage(language)
+        .map_err(|()| "Could not read the OpenAI API key.")?
+        .ok_or("OpenAI API key missing.")?;
+    if cancelled() {
+        return Err(CANCELLED);
+    }
+    let text = match query {
+        SearchQuery::Text(text) => text,
+        SearchQuery::Voice(wav) => {
+            let text = api.transcribe(&wav).map_err(api_error)?.trim().to_owned();
+            if text.is_empty() {
+                return Ok(SearchOutcome::NoSpeech);
+            }
+            // Show the transcript even if fetching the embedding subsequently fails.
+            on_transcript(text.clone());
+            text
+        }
+    };
+    if cancelled() {
+        return Err(CANCELLED);
+    }
     let index = ImageIndex::read(&root.join(INDEX_FILE)).map_err(|error| {
-        bevy::log::warn!("Could not read the image index for voice search: {error}");
+        bevy::log::warn!("Could not read the image index for search: {error}");
         "Could not read the image index."
     })?;
     let indexed = candidates.iter().filter_map(|(id, asset)| {
@@ -43,21 +70,10 @@ pub(in crate::canvas) fn search_images(
     if indexed.clone().next().is_none() {
         return Ok(SearchOutcome::NoIndexedImages);
     }
-    let api = OpenAi::from_storage()
-        .map_err(|()| "Could not read the OpenAI API key.")?
-        .ok_or("OpenAI API key missing.")?;
     if cancelled() {
         return Err(CANCELLED);
     }
-    let transcript = api.transcribe(&wav).map_err(api_error)?.trim().to_owned();
-    drop(wav);
-    if transcript.is_empty() {
-        return Ok(SearchOutcome::NoSpeech);
-    }
-    if cancelled() {
-        return Err(CANCELLED);
-    }
-    let mut vectors = api.embed(&[&transcript]).map_err(api_error)?;
+    let mut vectors = api.embed(&[&text]).map_err(api_error)?;
     let query = vectors
         .pop()
         .ok_or("OpenAI returned no search embedding.")?;
@@ -73,7 +89,7 @@ pub(in crate::canvas) fn search_images(
             thumbnail: directory.read_search_thumbnail(asset).ok(),
         })
         .collect();
-    Ok(SearchOutcome::Found { transcript, hits })
+    Ok(SearchOutcome::Found(hits))
 }
 
 fn api_error(error: Error) -> &'static str {

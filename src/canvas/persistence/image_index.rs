@@ -18,8 +18,11 @@ use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 
 use super::store::{BoardDirectory, BoardDocument, ItemContent, Result, atomic_write};
+use crate::canvas::settings_menu::SearchLanguage;
 use openai::{DESCRIPTION_MODEL, EMBEDDING_MODEL, Error, IndexApi, OpenAi, valid_embedding};
-pub(in crate::canvas) use search::{RESULT_COUNT, SearchHit, SearchOutcome, search_images};
+pub(in crate::canvas) use search::{
+    RESULT_COUNT, SearchHit, SearchOutcome, SearchQuery, search_images,
+};
 
 const INDEX_FILE: &str = "image-index.json";
 const FORMAT_VERSION: u32 = 2;
@@ -55,6 +58,7 @@ pub(super) struct IndexUpdates {
 enum Event {
     Assets(BTreeSet<String>),
     CredentialsChanged,
+    LanguageChanged(SearchLanguage),
     Stop,
 }
 
@@ -62,6 +66,7 @@ impl ImageIndexer {
     pub(super) fn start(
         directory: Arc<BoardDirectory>,
         document: &BoardDocument,
+        language: SearchLanguage,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<(Self, IndexUpdates)> {
         let (sender, events) = mpsc::channel();
@@ -72,7 +77,7 @@ impl ImageIndexer {
         thread::Builder::new()
             .name("board-image-index".into())
             .spawn(move || {
-                run(&directory, events, initial_assets, |entries| {
+                run(&directory, events, initial_assets, language, |entries| {
                     view.extend(entries);
                     wake();
                 });
@@ -92,6 +97,10 @@ impl ImageIndexer {
 
     pub(super) fn credentials_changed(&self) {
         let _ = self.sender.send(Event::CredentialsChanged);
+    }
+
+    pub(super) fn language_changed(&self, language: SearchLanguage) {
+        let _ = self.sender.send(Event::LanguageChanged(language));
     }
 }
 
@@ -224,6 +233,7 @@ fn run(
     directory: &BoardDirectory,
     events: mpsc::Receiver<Event>,
     assets: BTreeSet<String>,
+    mut language: SearchLanguage,
     publish_descriptions: impl Fn(DescriptionEntries),
 ) {
     let path = directory.root.join(INDEX_FILE);
@@ -243,7 +253,7 @@ fn run(
                 .collect(),
         );
     }
-    let mut worker = Worker::new(index, assets);
+    let mut worker = Worker::<OpenAi>::new(index, assets);
     let mut next_event = None;
     loop {
         for event in next_event.take().into_iter().chain(events.try_iter()) {
@@ -251,6 +261,12 @@ fn run(
                 Event::Assets(assets) => {
                     worker.failed.retain(|asset, _| assets.contains(asset));
                     worker.assets = assets;
+                }
+                Event::LanguageChanged(selected) => {
+                    language = selected;
+                    if let Some(api) = &mut worker.api {
+                        api.language = selected;
+                    }
                 }
                 Event::CredentialsChanged => {
                     worker.api = None;
@@ -264,12 +280,9 @@ fn run(
                 }
             }
         }
-        let wait = worker.step(
-            directory,
-            &path,
-            &publish_descriptions,
-            OpenAi::from_storage,
-        );
+        let wait = worker.step(directory, &path, &publish_descriptions, || {
+            OpenAi::from_storage(language)
+        });
         next_event = match wait {
             Some(wait) => match events.recv_timeout(wait) {
                 Ok(event) => Some(event),
@@ -595,6 +608,7 @@ mod tests {
         let (indexer, _) = ImageIndexer::start(
             Arc::new(BoardDirectory::read_only(directory.root.clone())),
             &BoardDocument::new(Vec::new()),
+            SearchLanguage::English,
             move || {
                 let _ = loaded.send(());
             },

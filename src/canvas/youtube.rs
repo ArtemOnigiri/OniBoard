@@ -739,9 +739,9 @@ mod tests {
 
     #[test]
     fn titles_take_at_most_two_lines() {
-        assert_eq!(wrap("Мир без смысла."), "Мир без смысла.");
-        let long = "Очень длинное название видео, которое никак не помещается в две строки \
-            карточки и поэтому заканчивается многоточием где-то во второй строке";
+        assert_eq!(wrap("A World Without Meaning"), "A World Without Meaning");
+        let long = "A very long video title that cannot fit on two lines of the card \
+            and therefore ends with an ellipsis somewhere on the second line";
         let wrapped = wrap(long);
         let lines: Vec<_> = wrapped.lines().collect();
         assert_eq!(lines.len(), 2, "{wrapped}");

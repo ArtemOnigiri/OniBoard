@@ -28,7 +28,8 @@ pub(super) struct SpaceDrag {
     pointer: Option<Vec2>,
 }
 
-pub(super) type Editors = Or<(With<ShaderEditor>, With<TextEditor>)>;
+pub(super) type TextFields = Or<(With<TextEditor>, With<super::voice_search::SearchField>)>;
+pub(super) type Editors = Or<(With<ShaderEditor>, TextFields)>;
 
 /// Route both halves of a Space + left drag through the existing middle-button
 /// path before picking, drawing, text and selection see the press.

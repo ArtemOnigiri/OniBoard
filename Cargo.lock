@@ -2116,6 +2116,7 @@ dependencies = [
  "clipboard-win",
  "cpal",
  "directories",
+ "earshot",
  "image",
  "libc",
  "naga",
@@ -2125,6 +2126,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
+ "sys-locale",
  "ureq",
  "uuid",
  "wgpu",
@@ -2673,6 +2675,12 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "earshot"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e25fc3bc3dc392046ff3341d3501200d669860a6c0904d3a55c663a8294f405"
 
 [[package]]
 name = "either"

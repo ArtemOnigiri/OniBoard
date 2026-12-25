@@ -1,4 +1,4 @@
-# Проверка проекта
+# Project Verification
 
-Не проводи визуальное тестирование проекта. Визуальную проверку пользователь выполняет самостоятельно.
-Git управляется только пользователем.
+Do not perform visual testing on the project. The user handles all visual checks.
+Only the user may perform Git operations.

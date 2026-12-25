@@ -1,0 +1,79 @@
+name: Build Board
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to build
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - windows-x86_64
+          - macos-arm64
+          - macos-x86_64
+          - linux-x86_64
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: >-
+          ${{ fromJSON(inputs.platform == 'all'
+            && '["windows-x86_64", "macos-arm64", "macos-x86_64", "linux-x86_64"]'
+            || format('["{0}"]', inputs.platform)) }}
+    runs-on: >-
+      ${{ matrix.platform == 'windows-x86_64' && 'windows-latest'
+        || matrix.platform == 'macos-arm64' && 'macos-26'
+        || matrix.platform == 'macos-x86_64' && 'macos-26-intel'
+        || 'ubuntu-24.04' }}
+    env:
+      ARCHIVE: board-${{ matrix.platform }}.${{ matrix.platform == 'linux-x86_64' && 'tar.gz' || 'zip' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ cmake pkg-config libasound2-dev libudev-dev libx11-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-0
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        if: runner.os != 'macOS'
+        run: cargo build --locked --release --bin board
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        run: Compress-Archive -LiteralPath target/release/board.exe -DestinationPath $env:ARCHIVE
+
+      - name: Package Linux executable
+        if: runner.os == 'Linux'
+        run: tar -czf "$ARCHIVE" -C target/release board
+
+      - name: Build and package Board.app
+        if: runner.os == 'macOS'
+        env:
+          BOARD_SIGN_IDENTITY: '-'
+        run: |
+          sh scripts/build-macos-app.sh
+          ditto -c -k --keepParent target/macos/Board.app "$ARCHIVE"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.ARCHIVE }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7

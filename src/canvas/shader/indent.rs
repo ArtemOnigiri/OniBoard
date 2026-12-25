@@ -13,7 +13,7 @@ use bevy::{
     text::{EditableText, FontCx, LayoutCx, TextEdit},
 };
 
-use super::text_history::select_and_reveal;
+use crate::canvas::text_history::select_and_reveal;
 
 const WIDTH: usize = 4;
 const INDENT: &str = "    ";

@@ -1,5 +1,7 @@
 mod credentials;
+mod language;
 pub(super) use credentials::read as read_api_key;
+pub(super) use language::SearchLanguage;
 
 use bevy::{
     clipboard::Clipboard,
@@ -15,6 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{CanvasCamera, SHORTCUT_MODIFIERS, setup_canvas};
 use credentials::Status;
+use language::LanguagePreference;
 
 pub(super) fn api_key_available() -> Result<bool, &'static str> {
     match credentials::status() {
@@ -57,6 +60,7 @@ pub(super) struct SettingsMenu {
     dialog: bool,
     blocks_board_input: bool,
     status: Status,
+    language: LanguagePreference,
     key_revision: u64,
     key: Zeroizing<String>,
     selected: bool,
@@ -70,6 +74,7 @@ impl Default for SettingsMenu {
             dialog: false,
             blocks_board_input: false,
             status: Status::default(),
+            language: LanguagePreference::default(),
             key_revision: 0,
             key: Zeroizing::new(String::with_capacity(MAX_KEY_LEN)),
             selected: false,
@@ -81,6 +86,18 @@ impl Default for SettingsMenu {
 impl SettingsMenu {
     pub(super) fn key_revision(&self) -> u64 {
         self.key_revision
+    }
+
+    pub(super) fn search_language(&self) -> SearchLanguage {
+        self.language.current
+    }
+
+    fn select_language(&mut self, language: SearchLanguage) {
+        if self.language.save(language).is_err() {
+            self.error = Some("Could not save the search language.");
+            return;
+        }
+        self.error = None;
     }
 
     pub(super) fn blocks_board_input(&self) -> bool {
@@ -171,7 +188,7 @@ fn read_menu_input(
     mut focus: ResMut<InputFocus>,
     mut clipboard: ResMut<Clipboard>,
     mut modifiers: Local<ButtonInput<KeyCode>>,
-    text_editors: Query<(), With<super::text::TextEditor>>,
+    text_editors: Query<(), super::navigation::TextFields>,
 ) {
     let (window_entity, window) = *window;
     // Consume board input for the whole frame when closing, including the release of a UI button.
@@ -198,7 +215,7 @@ fn read_menu_input(
                 if !window.focused || !key.state.is_pressed() {
                     continue;
                 }
-                // Escape in a text block only ends its editing.
+                // Escape in a text field only ends its editing.
                 let editing_text = focus
                     .get()
                     .is_some_and(|entity| text_editors.contains(entity));
@@ -280,6 +297,7 @@ enum MenuElement {
 
 #[derive(Component, Clone, Copy)]
 enum MenuButton {
+    Language(SearchLanguage),
     Close,
     Save,
     Remove,
@@ -339,6 +357,24 @@ fn spawn_menu(mut commands: Commands, camera: Single<Entity, With<CanvasCamera>>
                     ))
                     .with_child((EntryText, label("", 16.0, MUTED)));
                 panel.spawn((MenuElement::Status, label("", 15.0, MUTED)));
+                panel.spawn(label("Search language", 18.0, FOREGROUND));
+                panel
+                    .spawn(Node {
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: px(8),
+                        row_gap: px(8),
+                        ..default()
+                    })
+                    .with_children(|buttons| {
+                        for language in [SearchLanguage::English, SearchLanguage::Russian] {
+                            spawn_button(buttons, language.name(), MenuButton::Language(language));
+                        }
+                    });
+                panel.spawn(label(
+                    "Applies to voice search and new image descriptions.",
+                    15.0,
+                    MUTED,
+                ));
                 panel
                     .spawn(Node {
                         justify_content: JustifyContent::FlexEnd,
@@ -396,6 +432,7 @@ fn on_button(activate: On<Activate>, buttons: Query<&MenuButton>, mut menu: ResM
         return;
     }
     match buttons.get(activate.entity) {
+        Ok(MenuButton::Language(language)) => menu.select_language(*language),
         Ok(MenuButton::Close) => menu.close(),
         Ok(MenuButton::Save) => menu.save(),
         Ok(MenuButton::Remove) => menu.remove(),
@@ -469,8 +506,12 @@ fn style_buttons(
                 commands.entity(entity).remove::<InteractionDisabled>();
             }
         }
+        let selected =
+            matches!(action, MenuButton::Language(language) if *language == menu.search_language());
         background.set_if_neq(BackgroundColor(if disabled {
             Color::srgb_u8(45, 48, 55)
+        } else if selected {
+            Color::srgb_u8(54, 92, 160)
         } else if pressed {
             Color::srgb_u8(59, 71, 94)
         } else if hovered.get() {
@@ -487,8 +528,7 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn escape_discards_the_masked_entry_and_keeps_board_input_blocked_until_next_frame() {
+    fn menu_app() -> (App, Entity) {
         let mut app = App::new();
         app.add_message::<WindowEvent>()
             .init_resource::<InputFocus>()
@@ -505,6 +545,63 @@ mod tests {
             ))
             .id();
         app.world_mut().spawn(CanvasCamera);
+        (app, window)
+    }
+
+    #[test]
+    fn language_buttons_save_immediately_without_touching_the_api_key() {
+        let directory =
+            std::env::temp_dir().join(format!("board-language-{}", uuid::Uuid::new_v4()));
+        let (mut app, _) = menu_app();
+        {
+            let mut menu = app.world_mut().resource_mut::<SettingsMenu>();
+            menu.language = LanguagePreference::load(Some(directory.clone()), Some("en-US"));
+            menu.open = true;
+            menu.status = Status::Missing;
+            menu.insert("test-key", false);
+        }
+        app.update();
+        for (language, locale) in [
+            (SearchLanguage::Russian, "en-US"),
+            (SearchLanguage::English, "ru-RU"),
+        ] {
+            let world = app.world_mut();
+            let entity = world
+                .query::<(Entity, &MenuButton)>()
+                .iter(world)
+                .find_map(|(id, action)| {
+                    matches!(action, MenuButton::Language(value) if *value == language)
+                        .then_some(id)
+                })
+                .unwrap();
+            world.trigger(Activate { entity });
+            app.update();
+            let menu = app.world().resource::<SettingsMenu>();
+            assert_eq!(menu.search_language(), language);
+            assert_eq!(menu.key.as_str(), "test-key");
+            assert_eq!(menu.key_revision(), 0);
+            assert_eq!(
+                LanguagePreference::load(Some(directory.clone()), Some(locale)).current,
+                language
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_language_save_keeps_the_previous_choice() {
+        let mut menu = SettingsMenu {
+            language: LanguagePreference::load(None, Some("ru")),
+            ..default()
+        };
+        menu.select_language(SearchLanguage::English);
+        assert_eq!(menu.search_language(), SearchLanguage::Russian);
+        assert!(menu.error.is_some());
+    }
+
+    #[test]
+    fn escape_discards_the_masked_entry_and_keeps_board_input_blocked_until_next_frame() {
+        let (mut app, window) = menu_app();
         {
             let mut menu = app.world_mut().resource_mut::<SettingsMenu>();
             menu.open = true;

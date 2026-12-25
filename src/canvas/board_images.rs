@@ -23,8 +23,9 @@ use super::{
     model::{ModelAnimations, ModelFile, ModelOrbit, ModelView, is_model, list_bounds},
     navigate_canvas,
     quad_tree::{Bounds, QuadTree},
-    shader::{ShaderHistory, ShaderItem},
+    shader::ShaderItem,
     text::{TextBlock, TextItem},
+    text_history::TextHistory,
     video::{MediaClip, MediaPlayback, MediaPlayer, control_reach, controls_bounds, is_clip},
     youtube::YouTubeVideo,
 };
@@ -131,7 +132,7 @@ pub(super) struct BoardImages {
     state_revision: u64,
     clip_count: usize,
     models: HashSet<Uuid>,
-    shader_histories: HashMap<Uuid, ShaderHistory>,
+    shader_histories: HashMap<Uuid, TextHistory>,
 }
 
 impl BoardImages {
@@ -172,7 +173,7 @@ impl BoardImages {
         }
     }
 
-    pub(super) fn shader_history(&mut self, id: Uuid) -> &mut ShaderHistory {
+    pub(super) fn shader_history(&mut self, id: Uuid) -> &mut TextHistory {
         self.shader_histories.entry(id).or_default()
     }
 

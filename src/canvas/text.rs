@@ -33,7 +33,6 @@ use super::{
     history::{ImageEdit, ImageHistory},
     image_editing::{EditImages, ImageSelection},
     navigate_canvas, screen_offset,
-    shader::ShaderEditor,
 };
 
 /// New blocks have letters this large on screen, whatever the zoom.
@@ -202,8 +201,8 @@ fn read_text_input(
     mut history: ResMut<ImageHistory>,
     mut selection: ResMut<ImageSelection>,
     mut focus: ResMut<InputFocus>,
-    (shader_editors, text_editors): (
-        Query<(), With<ShaderEditor>>,
+    (editors, text_editors): (
+        Query<(), super::navigation::Editors>,
         Query<&EditableText, With<TextEditor>>,
     ),
     brush: Option<Res<Brush>>,
@@ -272,9 +271,7 @@ fn read_text_input(
                     continue;
                 }
                 let typing = tool.session.is_some()
-                    || focus
-                        .get()
-                        .is_some_and(|entity| shader_editors.contains(entity));
+                    || focus.get().is_some_and(|entity| editors.contains(entity));
                 if event.state != ButtonState::Pressed
                     || event.repeat
                     || typing
@@ -991,11 +988,11 @@ mod tests {
 
         let raster = raster_points(DEFAULT_FONT_POINTS);
         let two_lines = Vec2::new(6.0, 2.0 * LINE_HEIGHT) * raster;
-        type_text(&mut app, "Привет\nмир", two_lines);
+        type_text(&mut app, "Hello,\nworld", two_lines);
         let Ok([(text, geometry)]) = <[_; 1]>::try_from(texts(&app)) else {
             panic!("expected one block");
         };
-        assert_eq!(text, "Привет\nмир");
+        assert_eq!(text, "Hello,\nworld");
         assert!(geometry.size.abs_diff_eq(Vec2::new(64.0, 25.6), 1e-3));
         assert!(top_left(geometry).abs_diff_eq(Vec2::new(-200.0, 150.0), 1e-3));
 
@@ -1046,7 +1043,7 @@ mod tests {
     #[test]
     fn font_size_follows_the_block_size() {
         let block = TextBlock {
-            text: Arc::from("Привет"),
+            text: Arc::from("Hello"),
             color: DEFAULT_COLOR,
             font_size: 20.0,
             size: Vec2::new(100.0, 24.0),

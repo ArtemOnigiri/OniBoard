@@ -22,7 +22,7 @@ use super::{
     image_editing::ImageSelection,
     images::{ImagePixels, PendingImage},
     model::is_model,
-    settings_menu::SettingsMenu,
+    settings_menu::{SearchLanguage, SettingsMenu},
     setup_canvas,
     text::TextBlock,
     video::{is_audio, is_video},
@@ -39,7 +39,7 @@ use bevy::{
 use directories::BaseDirs;
 use image_index::ImageIndexer;
 pub(super) use image_index::{
-    ImageDescriptions, RESULT_COUNT, SearchHit, SearchOutcome, search_images,
+    ImageDescriptions, RESULT_COUNT, SearchHit, SearchOutcome, SearchQuery, search_images,
 };
 use store::{BoardDirectory, BoardDocument, BoardItem, ItemContent, Result};
 
@@ -61,7 +61,7 @@ impl Plugin for BoardPersistencePlugin {
                 (
                     autosave_board.after(super::shader::save_source),
                     camera::track_camera,
-                    update_index_credentials,
+                    update_index_settings,
                 ),
             );
     }
@@ -125,13 +125,15 @@ impl BoardStorage {
         mut saved: BoardDocument,
         observed_revision: (u64, u64),
         wake: impl Fn() + Send + Sync + 'static,
-        index_images: bool,
+        search_language: Option<SearchLanguage>,
     ) -> io::Result<Self> {
         let root = directory.root.clone();
         let wake = Arc::new(wake);
-        let (image_index, mut index_updates) = if index_images {
+        let (image_index, mut index_updates) = if let Some(language) = search_language {
             let wake_index = Arc::clone(&wake);
-            match ImageIndexer::start(Arc::clone(&directory), &saved, move || wake_index()) {
+            match ImageIndexer::start(Arc::clone(&directory), &saved, language, move || {
+                wake_index()
+            }) {
                 Ok((index, updates)) => (Some(index), Some(updates)),
                 Err(error) => {
                     warn!("Could not start OpenAI image indexing: {error}");
@@ -377,7 +379,7 @@ fn load_board(
         document,
         board.save_revision(),
         window_waker(proxy.as_deref()),
-        settings.is_some(),
+        settings.map(|menu| menu.search_language()),
     ) {
         Ok(storage) => {
             if let Some(index) = &storage.image_index {
@@ -392,17 +394,24 @@ fn load_board(
     }
 }
 
-fn update_index_credentials(
+fn update_index_settings(
     storage: Option<Res<BoardStorage>>,
     settings: Option<Res<SettingsMenu>>,
     mut observed_revision: Local<u64>,
+    mut observed_language: Local<Option<SearchLanguage>>,
 ) {
     if let (Some(storage), Some(settings)) = (storage, settings)
         && let Some(index) = &storage.image_index
-        && *observed_revision != settings.key_revision()
     {
-        *observed_revision = settings.key_revision();
-        index.credentials_changed();
+        if *observed_revision != settings.key_revision() {
+            *observed_revision = settings.key_revision();
+            index.credentials_changed();
+        }
+        let language = settings.search_language();
+        if *observed_language != Some(language) {
+            *observed_language = Some(language);
+            index.language_changed(language);
+        }
     }
 }
 

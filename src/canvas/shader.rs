@@ -40,7 +40,7 @@ use super::{
 };
 use editor::EditorSurface;
 use preview::{Preview, Program};
-pub(super) use text_history::{ShaderHistory, ShaderHistoryStep, save_source};
+pub(super) use text_history::{ShaderHistoryStep, save_source};
 
 /// The header's share of the item height. A model's header matches a shader's.
 pub(super) const HEADER_SHARE: f32 = 1.0 / 16.0;

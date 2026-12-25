@@ -33,7 +33,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shapes_russian_board_text_and_keeps_monospace_code() {
+    fn shapes_latin_and_cyrillic_board_text_and_keeps_monospace_code() {
         let mut app = App::new();
         app.init_resource::<Assets<Font>>()
             .init_resource::<FontCx>()
@@ -45,12 +45,12 @@ mod tests {
         let mut fonts = world.remove_resource::<FontCx>().unwrap();
         let assets = world.resource::<Assets<Font>>();
         let mut layout = LayoutCx::default();
+        let cyrillic: String = ('\u{0410}'..='\u{044f}')
+            .chain(['\u{0401}', '\u{0451}'])
+            .collect();
         for (style, text, expected) in [
-            (
-                TextFont::default(),
-                "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя×•…—",
-                KURALE,
-            ),
+            (TextFont::default(), "Board notes ×•…—", KURALE),
+            (TextFont::default(), cyrillic.as_str(), KURALE),
             (code_font(12.0), "0123456789", DEFAULT_FONT_DATA),
         ] {
             let mut builder = layout.ranged_builder(&mut fonts, text, 1.0, true);

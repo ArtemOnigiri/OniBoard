@@ -1,13 +1,15 @@
 use bevy::{
     input::mouse::MouseScrollUnit,
+    input_focus::{InputFocus, tab_navigation::TabIndex},
     picking::{events::PointerScroll, hover::Hovered},
     prelude::*,
-    ui::{Pressed, ScrollPosition},
-    ui_widgets::{Activate, Button},
-    window::PrimaryWindow,
+    text::{EditableText, TextCursorStyle, TextEdit, TextLayoutInfo},
+    ui::Pressed,
+    ui_widgets::{Activate, Button, TextInput},
+    window::{PrimaryWindow, RequestRedraw},
 };
 
-use super::{CameraFlight, Status, VoiceSearch, matches_asset};
+use super::{CameraFlight, SearchField, Status, VoiceInput, VoiceSearch, matches_asset};
 use crate::canvas::{
     CanvasCamera, board_images::BoardImages, persistence::RESULT_COUNT, settings_menu::SettingsMenu,
 };
@@ -17,7 +19,8 @@ const ACTIVITY_WIDTH: f32 = 76.0;
 const HEADER_HEIGHT: f32 = 32.0;
 const PADDING: f32 = 10.0;
 const GAP: f32 = 8.0;
-const TRANSCRIPT_MAX_HEIGHT: f32 = 68.0;
+const FIELD_HEIGHT: f32 = 72.0;
+const SEARCH_HEIGHT: f32 = HEADER_HEIGHT + 2.0 * PADDING + GAP + FIELD_HEIGHT;
 const NORMAL: Color = Color::srgb_u8(48, 52, 61);
 const HOVERED: Color = Color::srgb_u8(67, 74, 88);
 const PRESSED: Color = Color::srgb_u8(85, 96, 117);
@@ -26,7 +29,7 @@ const MUTED: Color = Color::srgb_u8(175, 181, 193);
 const RECORDING: Color = Color::srgb_u8(244, 94, 94);
 
 pub(super) fn width(window_width: f32, status: &Status) -> f32 {
-    let width = if status.is_busy() {
+    let width = if !status.has_field() {
         ACTIVITY_WIDTH
     } else {
         MAX_WIDTH
@@ -36,9 +39,10 @@ pub(super) fn width(window_width: f32, status: &Status) -> f32 {
 
 pub(super) fn height(status: &Status) -> Option<f32> {
     match status {
-        Status::Results { hits, .. } if hits.is_empty() => Some(160.0),
+        Status::Results { hits, .. } if hits.is_empty() => Some(SEARCH_HEIGHT + 36.0),
         Status::Results { .. } => None,
-        Status::Notice(_) => Some(110.0),
+        Status::Notice(_) => Some(SEARCH_HEIGHT + 60.0),
+        Status::Ready | Status::TextLoading => Some(SEARCH_HEIGHT),
         _ => Some(HEADER_HEIGHT + 2.0 * PADDING),
     }
 }
@@ -50,10 +54,7 @@ pub(super) struct Panel;
 pub(super) struct NoticeText;
 
 #[derive(Component)]
-pub(super) struct TranscriptViewport;
-
-#[derive(Component)]
-pub(super) struct TranscriptText;
+pub(super) struct SearchHint;
 
 #[derive(Component)]
 pub(super) struct Activity;
@@ -114,6 +115,7 @@ pub(super) fn spawn(mut commands: Commands, camera: Single<Entity, With<CanvasCa
                         BorderColor::all(MUTED),
                         Pickable::IGNORE,
                     ));
+                    header.spawn((SearchHint, label("Enter to search", 14.0, MUTED)));
                     header
                         .spawn((
                             PanelButton::Close,
@@ -136,27 +138,35 @@ pub(super) fn spawn(mut commands: Commands, camera: Single<Entity, With<CanvasCa
                 });
             panel
                 .spawn((
-                    TranscriptViewport,
-                    ScrollPosition::default(),
+                    SearchField,
+                    TextInput,
+                    Hovered::default(),
+                    TabIndex(0),
+                    TextFont::from_font_size(16.0),
+                    TextColor(FOREGROUND),
+                    TextLayout::linebreak(LineBreak::WordOrCharacter),
+                    TextCursorStyle {
+                        color: FOREGROUND,
+                        selection_color: Color::srgba(0.28, 0.58, 1.0, 0.45),
+                        unfocused_selection_color: Color::NONE,
+                        ..default()
+                    },
+                    TextLayoutInfo::default(),
                     Node {
                         display: Display::None,
                         flex_shrink: 0.0,
-                        flex_direction: FlexDirection::Column,
                         width: percent(100),
-                        overflow: Overflow::scroll_y(),
+                        height: px(FIELD_HEIGHT),
+                        padding: UiRect::all(px(6)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(6)),
+                        overflow: Overflow::clip(),
                         ..default()
                     },
+                    BackgroundColor(Color::srgb_u8(22, 24, 30)),
+                    BorderColor::all(NORMAL),
                 ))
-                .with_child((
-                    TranscriptText,
-                    label("", 16.0, FOREGROUND),
-                    TextLayout::linebreak(LineBreak::WordOrCharacter),
-                    Node {
-                        flex_shrink: 0.0,
-                        ..default()
-                    },
-                ))
-                .observe(scroll_transcript);
+                .observe(scroll_field);
             panel.spawn((
                 NoticeText,
                 label("", 14.0, MUTED),
@@ -207,20 +217,18 @@ fn label(text: &str, size: f32, color: Color) -> impl Bundle {
     )
 }
 
-fn scroll_transcript(
+fn scroll_field(
     event: On<PointerScroll>,
     window: Single<&Window, With<PrimaryWindow>>,
-    mut transcripts: Query<(&ComputedNode, &mut ScrollPosition), With<TranscriptViewport>>,
+    mut fields: Query<&mut EditableText, With<SearchField>>,
 ) {
-    let Ok((node, mut position)) = transcripts.get_mut(event.entity) else {
-        return;
-    };
-    let delta = match event.unit {
-        MouseScrollUnit::Line => event.y * 24.0,
-        MouseScrollUnit::Pixel => event.y / window.scale_factor(),
-    };
-    let max = (node.content_size().y - node.size().y).max(0.0) * node.inverse_scale_factor();
-    position.0.y = (position.0.y - delta).clamp(0.0, max);
+    if let Ok(mut field) = fields.get_mut(event.entity) {
+        let delta = match event.unit {
+            MouseScrollUnit::Line => event.y * 24.0 * window.scale_factor(),
+            MouseScrollUnit::Pixel => event.y,
+        };
+        field.queue_edit(TextEdit::ScrollBy(Vec2::new(0.0, -delta)));
+    }
 }
 
 fn activate(
@@ -258,8 +266,8 @@ pub(super) fn sync(
         Single<(&mut Node, &mut BorderColor, &mut BackgroundColor), With<Activity>>,
         Query<(&PanelButton, &mut Node)>,
         Query<(&Thumbnail, &mut Node, &mut ImageNode)>,
-        Single<&mut Text, With<TranscriptText>>,
-        Single<(&mut Node, &mut ScrollPosition), With<TranscriptViewport>>,
+        Single<&mut Node, With<SearchField>>,
+        Single<&mut Node, With<SearchHint>>,
     )>,
     mut last: Local<(Vec2, u64)>,
 ) {
@@ -282,9 +290,9 @@ pub(super) fn sync(
         .map_unchanged(|node| &mut node.height)
         .set_if_neq(panel_height);
 
-    let (message, transcript, hits) = match status {
-        Some(Status::Notice(text)) => (*text, "", &[][..]),
-        Some(Status::Results { transcript, hits }) => {
+    let (message, hits) = match status {
+        Some(Status::Notice(text)) => (*text, &[][..]),
+        Some(Status::Results { hits }) => {
             let mut current = hits
                 .iter()
                 .filter(|hit| matches_asset(&board, hit.id, &hit.asset));
@@ -295,9 +303,9 @@ pub(super) fn sync(
             } else {
                 "No previews."
             };
-            (message, transcript.as_str(), hits.as_slice())
+            (message, hits.as_slice())
         }
-        _ => ("", "", &[][..]),
+        _ => ("", &[][..]),
     };
     let (mut text, mut node) = ui.p1().into_inner();
     show(&mut node, !message.is_empty());
@@ -307,42 +315,31 @@ pub(super) fn sync(
     let (mut indicator, mut border, mut fill) = ui.p2().into_inner();
     show(&mut indicator, status.is_some_and(Status::is_busy));
     let recording = matches!(status, Some(Status::Listening));
-    border.set_if_neq(BorderColor::all(if recording { RECORDING } else { MUTED }));
+    let loading = status.is_some_and(Status::is_loading);
+    let size = if loading || recording { px(16) } else { px(8) };
+    if indicator.width != size {
+        indicator.width = size;
+        indicator.height = size;
+    }
+    border.set_if_neq(if loading {
+        BorderColor {
+            top: Color::NONE,
+            ..BorderColor::all(FOREGROUND)
+        }
+    } else {
+        BorderColor::all(if recording { RECORDING } else { MUTED })
+    });
     fill.set_if_neq(BackgroundColor(if recording {
         RECORDING
     } else {
         Color::NONE
     }));
 
-    let transcript_height = ((window.height() - HEADER_HEIGHT - 2.0 * PADDING - GAP).max(0.0)
-        * 0.35)
-        .min(TRANSCRIPT_MAX_HEIGHT);
-    let mut query = ui.p5();
-    let changed = query.0 != transcript;
-    if changed {
-        query.0 = transcript.to_owned();
-    }
-    let (mut viewport, mut scroll) = ui.p6().into_inner();
-    show(&mut viewport, !transcript.is_empty());
-    viewport
-        .map_unchanged(|node| &mut node.max_height)
-        .set_if_neq(px(transcript_height));
-    if changed {
-        scroll.0 = Vec2::ZERO;
-    }
-
+    let has_field = status.is_some_and(Status::has_field);
+    show(&mut ui.p5(), has_field);
+    show(&mut ui.p6(), has_field);
     let tile_width = (panel_width - 2.0 * PADDING).max(0.0);
-    let reserved_for_transcript = if transcript.is_empty() {
-        0.0
-    } else {
-        transcript_height + GAP
-    };
-    let height_for_tiles = (window.height()
-        - HEADER_HEIGHT
-        - 2.0 * PADDING
-        - RESULT_COUNT as f32 * GAP
-        - reserved_for_transcript)
-        .max(0.0);
+    let height_for_tiles = (window.height() - SEARCH_HEIGHT - RESULT_COUNT as f32 * GAP).max(0.0);
     let tile_height = (height_for_tiles / RESULT_COUNT as f32).min(112.0);
     let current_hit = |index: usize| {
         hits.get(index)
@@ -376,6 +373,41 @@ pub(super) fn sync(
     }
 }
 
+fn smooth_level(current: f32, target: f32, seconds: f32) -> f32 {
+    // Follow syllables quickly and ease back down between them at any frame rate.
+    let time_constant = if target > current { 0.035 } else { 0.16 };
+    current + (target - current) * (1.0 - (-seconds / time_constant).exp())
+}
+
+pub(super) fn animate_activity(
+    search: Res<VoiceSearch>,
+    input: NonSend<VoiceInput>,
+    time: Res<Time<Real>>,
+    mut level: Local<f32>,
+    mut indicator: Single<&mut UiTransform, With<Activity>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if matches!(search.status, Some(Status::Listening)) {
+        let target = input
+            .recorder
+            .as_ref()
+            .map_or(0.0, |recorder| recorder.level());
+        *level = smooth_level(*level, target, time.delta_secs());
+        // Scale around a fixed center so the close button never moves.
+        indicator.set_if_neq(UiTransform::from_scale(Vec2::splat(0.5 + *level)));
+        redraw.write(RequestRedraw);
+        return;
+    }
+    *level = 0.0;
+    if search.status.as_ref().is_some_and(Status::is_loading) {
+        let angle = time.elapsed_secs() * std::f32::consts::TAU / 0.85;
+        indicator.set_if_neq(UiTransform::from_rotation(Rot2::radians(angle)));
+        redraw.write(RequestRedraw);
+    } else {
+        indicator.set_if_neq(UiTransform::IDENTITY);
+    }
+}
+
 fn show(node: &mut Mut<Node>, visible: bool) {
     node.reborrow()
         .map_unchanged(|node| &mut node.display)
@@ -387,8 +419,16 @@ fn show(node: &mut Mut<Node>, visible: bool) {
 }
 
 pub(super) fn style(
+    focus: Res<InputFocus>,
+    mut field: Single<(Entity, &mut BorderColor), With<SearchField>>,
     mut buttons: Query<(&PanelButton, &Hovered, Has<Pressed>, &mut BackgroundColor)>,
 ) {
+    let border = if focus.get() == Some(field.0) {
+        Color::srgb_u8(112, 165, 242)
+    } else {
+        NORMAL
+    };
+    field.1.set_if_neq(BorderColor::all(border));
     for (button, hovered, pressed, mut background) in &mut buttons {
         background.set_if_neq(BackgroundColor(if pressed {
             PRESSED
@@ -399,5 +439,21 @@ pub(super) fn style(
         } else {
             NORMAL
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::smooth_level;
+
+    #[test]
+    fn recording_level_rises_faster_than_it_falls_at_any_frame_rate() {
+        let rise = smooth_level(0.0, 1.0, 0.04);
+        let fall = smooth_level(1.0, 0.0, 0.04);
+        assert!(rise > 0.5 && rise < 1.0);
+        assert!(fall > 0.5 && fall < 1.0);
+        let two_frames = smooth_level(smooth_level(0.0, 1.0, 0.02), 1.0, 0.02);
+        assert!((two_frames - rise).abs() < 1e-6);
+        assert!(smooth_level(fall, 0.0, 1.0) < 0.01);
     }
 }

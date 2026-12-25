@@ -16,6 +16,7 @@ mod rectangle_outline;
 mod settings_menu;
 mod shader;
 mod text;
+mod text_history;
 mod video;
 mod voice_search;
 mod youtube;

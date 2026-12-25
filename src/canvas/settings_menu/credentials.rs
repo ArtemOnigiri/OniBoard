@@ -163,7 +163,7 @@ impl Store {
     }
 }
 
-fn private_directory(path: &Path) -> io::Result<()> {
+pub(super) fn private_directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -214,7 +214,7 @@ fn read_file(path: &Path, limit: usize) -> io::Result<Option<Secret>> {
     Ok(Some(bytes))
 }
 
-fn write_private(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+pub(super) fn write_private(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
     let temp = path.with_file_name(format!(".write-{}", Uuid::new_v4()));
     let mut file = create_private(&temp)?;
     let result = (|| {
