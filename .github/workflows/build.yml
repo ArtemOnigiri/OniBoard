@@ -11,8 +11,6 @@ on:
         options:
           - all
           - windows-x86_64
-          - macos-arm64
-          - macos-x86_64
           - linux-x86_64
 
 permissions:
@@ -26,13 +24,9 @@ jobs:
       matrix:
         platform: >-
           ${{ fromJSON(inputs.platform == 'all'
-            && '["windows-x86_64", "macos-arm64", "macos-x86_64", "linux-x86_64"]'
+            && '["windows-x86_64", "linux-x86_64"]'
             || format('["{0}"]', inputs.platform)) }}
-    runs-on: >-
-      ${{ matrix.platform == 'windows-x86_64' && 'windows-latest'
-        || matrix.platform == 'macos-arm64' && 'macos-26'
-        || matrix.platform == 'macos-x86_64' && 'macos-26-intel'
-        || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.platform == 'windows-x86_64' && 'windows-latest' || 'ubuntu-24.04' }}
     env:
       ARCHIVE: board-${{ matrix.platform }}.${{ matrix.platform == 'linux-x86_64' && 'tar.gz' || 'zip' }}
     steps:
@@ -52,7 +46,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release
-        if: runner.os != 'macOS'
         run: cargo build --locked --release --bin board
 
       - name: Package Windows executable
@@ -63,17 +56,68 @@ jobs:
         if: runner.os == 'Linux'
         run: tar -czf "$ARCHIVE" -C target/release board
 
-      - name: Build and package Board.app
-        if: runner.os == 'macOS'
-        env:
-          BOARD_SIGN_IDENTITY: '-'
-        run: |
-          sh scripts/build-macos-app.sh
-          ditto -c -k --keepParent target/macos/Board.app "$ARCHIVE"
-
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ env.ARCHIVE }}
           archive: false
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
+
+  publish:
+    name: Publish downloads
+    needs: build
+    # Publish available archives even if another platform failed.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: board-latest-build
+      queue: max
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: 'board-{windows-x86_64.zip,linux-x86_64.tar.gz}'
+          path: downloads
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Update the latest build for each available platform
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(downloads/board-*.zip downloads/board-*.tar.gz)
+          if (( ${#files[@]} == 0 )); then
+            echo "::warning::No builds to publish"
+            exit 0
+          fi
+
+          tag=latest-build
+          if release=$(gh release view "$tag" --json assets); then
+            # A slower run or a retry must not replace a newer platform build.
+            newer=$(jq -r --argjson run "$GITHUB_RUN_NUMBER" '
+              .assets[] | select((.label // "" | capture("build (?<n>[0-9]+),").n | tonumber) > $run)
+              | .name' <<< "$release")
+          fi
+
+          assets=()
+          for file in "${files[@]}"; do
+            if grep -Fxq "${file##*/}" <<< "${newer:-}"; then
+              echo "Keeping newer build of ${file##*/}"
+              continue
+            fi
+            assets+=("$file#${file##*/} (build $GITHUB_RUN_NUMBER, ${GITHUB_SHA:0:7})")
+          done
+
+          if (( ${#assets[@]} == 0 )); then
+            exit 0
+          elif [[ -n "$release" ]]; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" \
+              --title "Latest Board builds" \
+              --notes 'Each archive is the latest successful build for its platform from `main`. The asset label shows the build number and source commit.'
+          fi
